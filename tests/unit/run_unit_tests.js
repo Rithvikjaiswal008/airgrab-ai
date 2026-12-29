@@ -259,6 +259,20 @@ async function runSuite() {
     assert(JSON.parse(parsed.packets[0].message).ok === true);
   });
 
+  await test('MQTT 3.1.1 handles 4KB SDP payload split across 2 frames', () => {
+    if (!mqttLite) return;
+    const bigPayload = JSON.stringify({ kind: 'rtc-offer', sdp: 'v=0\r\n' + 'a=candidate:'.repeat(320) });
+    const pub = mqttLite.buildPublishPacket('airgrab/v2/room/sig/peer1', bigPayload);
+    const p1 = mqttLite.parseIncomingPackets(pub.subarray(0, 500));
+    assert(p1.packets.length === 0 && p1.remaining.length === 500, 'Partial frame should buffer cleanly');
+    const merged = new Uint8Array(p1.remaining.length + pub.length - 500);
+    merged.set(p1.remaining, 0);
+    merged.set(pub.subarray(500), p1.remaining.length);
+    const p2 = mqttLite.parseIncomingPackets(merged);
+    assert(p2.packets.length === 1 && p2.remaining.length === 0, 'Complete frame should parse cleanly');
+    assert(JSON.parse(p2.packets[0].message).sdp.length === JSON.parse(bigPayload).sdp.length);
+  });
+
   return { passed, failed, total: passed + failed, results };
 }
 

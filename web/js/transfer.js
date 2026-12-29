@@ -22,6 +22,7 @@ import { sanitizeFilename, sanitizeRelativePath, resolveDuplicateName, generateU
 const ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
+  { urls: 'stun:stun.cloudflare.com:3478' },
 ];
 
 const HIGH_WATERMARK = 1024 * 1024; // 1 MiB data channel buffer cap
@@ -38,8 +39,14 @@ export class TransferEngine {
     this.remotePeer = null; // Device object
     this.isInitiator = false;
     this.connectTimer = null;
+    this.disconnectGraceTimer = null;
     this.expiryTimer = null;
     this.lastConnectAttemptPeerId = null;
+    this._pendingIce = [];
+    this._rxQueue = Promise.resolve();
+    this._handshakePromise = null;
+    this._helloSent = false;
+    this._remoteTrusted = false;
 
     // Transfer state machines
     this.outgoing = null; // { id, files, manifest, totalBytes, expiresAt, sending, paused, cancelled, lastPayload, startedAt, sentBytes, faceVerified }
@@ -136,6 +143,7 @@ export class TransferEngine {
 
         await this._createPeerConnection(peerDev);
         await this.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        await this._flushPendingIce();
         const answer = await this.pc.createAnswer();
         await this.pc.setLocalDescription(answer);
         this.discovery.sendSignal(from, {
@@ -146,11 +154,15 @@ export class TransferEngine {
         this._startConnectTimeout(from);
       } else if (payload.kind === 'rtc-answer' && this.pc && this.remotePeer?.id === from) {
         await this.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+        await this._flushPendingIce();
       } else if (payload.kind === 'rtc-ice' && this.pc && this.remotePeer?.id === from && payload.candidate) {
-        try {
-          await this.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
-        } catch {
-          // Ignore stale ICE candidate
+        if (this.pc.remoteDescription && this.pc.remoteDescription.type) {
+          try {
+            await this.pc.addIceCandidate(new RTCIceCandidate(payload.candidate));
+          } catch {}
+        } else {
+          // Queue early ICE candidates until remoteDescription is applied
+          this._pendingIce.push(payload.candidate);
         }
       } else if (payload.kind === 'rtc-busy' && this.remotePeer?.id === from) {
         this.notify.notify('Device busy', 'The other device is already connected to another peer.', 'warning');
@@ -161,8 +173,21 @@ export class TransferEngine {
     }
   }
 
+  async _flushPendingIce() {
+    if (!this.pc || !this._pendingIce.length) return;
+    const queue = this._pendingIce.splice(0);
+    for (const c of queue) {
+      try {
+        await this.pc.addIceCandidate(new RTCIceCandidate(c));
+      } catch {}
+    }
+  }
+
   async _createPeerConnection(device) {
     this._closeRTC();
+    // Prepare ephemeral ECDH P-256 keypair BEFORE any DataChannel message can arrive
+    this._handshakePromise = this.security.prepareHandshake();
+    this._helloSent = false;
     this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
 
     this.pc.onicecandidate = (e) => {
@@ -182,9 +207,22 @@ export class TransferEngine {
     this.pc.onconnectionstatechange = () => {
       if (!this.pc) return;
       const st = this.pc.connectionState;
-      if (st === 'failed' || st === 'disconnected' || st === 'closed') {
+      if (st === 'connected') {
+        clearTimeout(this.disconnectGraceTimer);
+        this.disconnectGraceTimer = null;
+      } else if (st === 'disconnected') {
+        // Brief Wi-Fi blips recover — wait 5s before tearing down the session
+        clearTimeout(this.disconnectGraceTimer);
+        this.disconnectGraceTimer = setTimeout(() => {
+          if (this.pc && this.pc.connectionState === 'disconnected' && this.store.connectionState !== 'idle') {
+            this.notify.notify('Device disconnected', `${this.remotePeer?.name || 'Peer'} lost connection.`, 'warning');
+            this.disconnect(false);
+          }
+        }, 5000);
+      } else if (st === 'failed' || st === 'closed') {
+        clearTimeout(this.disconnectGraceTimer);
         if (this.store.connectionState !== 'idle') {
-          this.notify.notify('Device disconnected', `${this.remotePeer?.name || 'Peer'} connection closed.`, 'warning');
+          this.notify.notify('Connection lost', `${this.remotePeer?.name || 'Peer'} could not stay connected (check NAT/firewall).`, 'warning');
           this.disconnect(false);
         }
       }
@@ -198,7 +236,7 @@ export class TransferEngine {
         this.notify.notify('Connection timed out', 'Could not establish a direct peer-to-peer link. Check Wi-Fi/firewall or try again.', 'warning');
         this.disconnect(false);
       }
-    }, 15000);
+    }, 20000);
   }
 
   _attachDataChannel(dc) {
@@ -208,12 +246,16 @@ export class TransferEngine {
     dc.onopen = async () => {
       clearTimeout(this.connectTimer);
       try {
-        const hello = await this.security.prepareHandshake();
-        this._sendJSON({
-          t: 'hello',
-          device: this.discovery.getSelfInfo(this.security.fingerprint),
-          sec: hello,
-        });
+        if (!this._handshakePromise) this._handshakePromise = this.security.prepareHandshake();
+        const hello = await this._handshakePromise;
+        if (!this._helloSent) {
+          this._helloSent = true;
+          this._sendJSON({
+            t: 'hello',
+            device: this.discovery.getSelfInfo(this.security.fingerprint),
+            sec: hello,
+          });
+        }
       } catch (e) {
         this.notify.notify('Security handshake error', e.message, 'error');
       }
@@ -221,13 +263,16 @@ export class TransferEngine {
 
     dc.onmessage = (event) => {
       if (!this.security.rateLimiter.allow(this.remotePeer?.id || 'peer')) return;
-      if (event.data instanceof ArrayBuffer) {
-        this._handleBinaryChunk(event.data).catch(e => this._failActive(e.message));
-      } else if (typeof event.data === 'string') {
-        let msg;
-        try { msg = JSON.parse(event.data); } catch { return; }
-        this._handleControlMessage(msg).catch(e => this._failActive(e.message));
-      }
+      // Strictly serialize all control & binary frames so chunks never overtake async file-start!
+      this._rxQueue = this._rxQueue.then(async () => {
+        if (event.data instanceof ArrayBuffer) {
+          await this._handleBinaryChunk(event.data);
+        } else if (typeof event.data === 'string') {
+          let msg;
+          try { msg = JSON.parse(event.data); } catch { return; }
+          await this._handleControlMessage(msg);
+        }
+      }).catch(e => this._failActive(e.message));
     };
 
     dc.onclose = () => {
@@ -269,6 +314,12 @@ export class TransferEngine {
 
   _closeRTC() {
     clearTimeout(this.connectTimer);
+    clearTimeout(this.disconnectGraceTimer);
+    this.disconnectGraceTimer = null;
+    this._pendingIce = [];
+    this._rxQueue = Promise.resolve();
+    this._handshakePromise = null;
+    this._helloSent = false;
     if (this.dc) {
       this.dc.onopen = this.dc.onmessage = this.dc.onclose = this.dc.onerror = null;
       try { this.dc.close(); } catch {}
@@ -309,6 +360,9 @@ export class TransferEngine {
 
     if (m.t === 'hello') {
       if (m.device) this.remotePeer = { ...this.remotePeer, ...m.device };
+      // Guarantee local ECDH keypair is ready before deriving shared AES-256-GCM key!
+      if (!this._handshakePromise) this._handshakePromise = this.security.prepareHandshake();
+      await this._handshakePromise;
       const hs = await this.security.completeHandshake(m.sec);
       this.store.connectionSAS = hs.sasCode;
       const alreadyTrusted = this.store.isTrusted(this.remotePeer.id, hs.peerFingerprint);
@@ -327,6 +381,9 @@ export class TransferEngine {
 
     if (m.t === 'trust-ack') {
       this._remoteTrusted = Boolean(m.trusted);
+      if (this._remoteTrusted && this.store.connectionState === 'trusted') {
+        this.notify.notify('Ready to transfer!', `Both devices trusted each other. Encrypted channel active (${this.security.encryptedReady ? 'AES-256-GCM' : 'DTLS'}).`, 'success');
+      }
       return;
     }
 
@@ -337,7 +394,8 @@ export class TransferEngine {
     }
 
     if (!this.isTrustedConnection) {
-      this._sendJSON({ t: 'reject', id: m.id, reason: 'Peer device not yet trusted' });
+      this._sendJSON({ t: 'reject', id: m.id, reason: `Device "${this.store.device.name}" has not clicked "Trust This Device" yet.` });
+      this.notify.notify('Trust required', `Click "Trust This Device" to accept incoming requests from ${this.remotePeer?.name || 'peer'}.`, 'warning');
       return;
     }
 

@@ -239,12 +239,30 @@ export function renderSendView(store) {
         <div class="card-header">
           <div>
             <h2 class="card-title">${getIcon('hand', 18)} Air-Grab Transfer Control</h2>
-            <p class="card-sub">${connPeer && store.connectionState === 'trusted' ? `Target: ${escapeHTML(connPeer.name)} (${escapeHTML(connPeer.os)})` : 'Connect & trust a nearby device first.'}</p>
+            <p class="card-sub">${connPeer && store.connectionState === 'trusted' ? `Target: ${escapeHTML(connPeer.name)} (${escapeHTML(connPeer.os)})` : 'Complete the checklist below to send securely.'}</p>
+          </div>
+        </div>
+        <div style="display:flex;flex-direction:column;gap:7px;margin-bottom:14px;font-size:12.5px">
+          <div class="row-between" style="padding:7px 10px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border)">
+            <span>1. Peer connected &amp; trusted on both devices</span>
+            <span class="pill ${store.connectionState === 'trusted' ? 'pill-mint' : (store.connectionState === 'awaiting-approval' ? 'pill-warn' : '')}">${store.connectionState === 'trusted' ? 'Ready' : (store.connectionState === 'awaiting-approval' ? 'Click Trust!' : 'Not Connected')}</span>
+          </div>
+          <div class="row-between" style="padding:7px 10px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border)">
+            <span>2. Biometric verification consent</span>
+            ${store.settings.biometricConsent ? '<span class="pill pill-mint">Enabled</span>' : '<button class="btn btn-mint btn-sm" style="padding:3px 9px;font-size:11px" data-action="grant-consent">Enable</button>'}
+          </div>
+          <div class="row-between" style="padding:7px 10px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border)">
+            <span>3. Camera &amp; AI Vision models</span>
+            <span class="pill ${store.vision.active ? 'pill-mint' : ''}">${store.vision.active ? 'Live' : 'Start Camera'}</span>
+          </div>
+          <div class="row-between" style="padding:7px 10px;border-radius:10px;background:var(--bg-input);border:1px solid var(--border)">
+            <span>4. File(s) selected</span>
+            <span class="pill ${store.selectedFiles.length ? 'pill-mint' : ''}">${store.selectedFiles.length ? `${store.selectedFiles.length} ready` : 'None'}</span>
           </div>
         </div>
         <div class="callout callout-mint mb-2">
           ${getIcon('shieldCheck', 18)}
-          <span><b>End-to-end verification:</b> Files are <u>never transmitted</u> until both devices verify the same user's face and liveness check.</span>
+          <span><b>End-to-end verification:</b> Files are <u>never transmitted</u> until both devices click Trust and verify the same user's face and liveness check.</span>
         </div>
         <div class="row">
           <button class="btn btn-mint" data-action="manual-grab" ${!store.selectedFiles.length || store.connectionState !== 'trusted' ? 'disabled' : ''}>

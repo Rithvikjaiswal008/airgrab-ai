@@ -566,10 +566,16 @@ class AirGrabApp {
         }
       } else if (action === 'manual-grab') {
         this.switchView('vision');
-        this.vision.manualGrabVerify();
+        if (!this.vision.active && !this.store.vision.loading) {
+          await this.vision.start();
+        }
+        if (this.vision.active) this.vision.manualGrabVerify();
       } else if (action === 'manual-release') {
         this.switchView('vision');
-        this.vision.manualReleaseVerify();
+        if (!this.vision.active && !this.store.vision.loading) {
+          await this.vision.start();
+        }
+        if (this.vision.active) this.vision.manualReleaseVerify();
       } else if (action === 'pause-transfer') {
         this.transfer.pause();
       } else if (action === 'resume-transfer') {

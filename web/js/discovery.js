@@ -278,7 +278,7 @@ export class DiscoveryManager {
 
     const topicBase = this.mqttTopicBase;
     const client = new MqttLiteClient(brokerUrl, {
-      clientId: `ag-${this.store.device.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 18)}`,
+      clientId: `ag-${this.store.device.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}-${Math.random().toString(36).slice(2, 7)}`,
       onConnect: () => {
         if (this.destroyed || this.mqtt !== client) return;
         this.mqttConnected = true;
