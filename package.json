@@ -1,0 +1,20 @@
+{
+  "name": "airgrab-ai",
+  "version": "2.0.0",
+  "description": "AirGrab AI — Grab. Move. Release. Transfer. Cross-platform touchless file transfer with AI hand gestures and facial identity verification.",
+  "private": true,
+  "scripts": {
+    "start": "node server/server.js",
+    "server": "node server/server.js",
+    "test": "node tests/unit/run_unit_tests.js",
+    "check": "node --check server/server.js",
+    "tauri": "tauri",
+    "build": "tauri build"
+  },
+  "engines": {
+    "node": ">=18.0.0"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.0.0"
+  }
+}

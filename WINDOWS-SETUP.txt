@@ -1,0 +1,35 @@
+AIRGRAB AI v2.0 — WINDOWS QUICK START GUIDE
+===========================================
+
+NOTE: This ZIP contains the complete AirGrab AI web app, PWA, zero-dependency
+discovery/signaling server, Tauri 2 desktop source, and one-click Windows
+launcher/builder scripts. It does NOT contain a precompiled .exe/.msi installer.
+
+1) FASTEST WAY TO RUN ON WINDOWS (NO BUILD REQUIRED)
+   a. Extract this entire ZIP to a folder (e.g. C:\AirGrab-AI).
+   b. Install Node.js 18+ LTS from https://nodejs.org/ (one-time).
+   c. Double-click: START-AirGrab-Windows.bat
+   d. Your browser opens http://localhost:8000 automatically.
+   e. Click "Install AirGrab App" in the sidebar to install as a Windows PWA app.
+
+2) SHARE WITH OTHER LAPTOPS ON THE SAME WI-FI
+   - When START-AirGrab-Windows.bat runs, it prints your LAN URL (e.g. http://192.168.1.25:8000).
+   - Allow Node.js on Private Networks if Windows Defender Firewall asks.
+   - Open that URL in Chrome or Edge on the other Windows/Mac laptops.
+   - For webcam access over plain LAN HTTP on another PC, either:
+     * Use free HTTPS with Cloudflare Tunnel: cloudflared tunnel --url http://localhost:8000
+     * Or enable Chrome/Edge flag: chrome://flags/#unsafely-treat-insecure-origin-as-secure
+       and add http://<host-ip>:8000 (trusted Wi-Fi only).
+
+3) BUILD NATIVE WINDOWS .EXE & .MSI INSTALLERS
+   a. Install Node.js 18+, Rust (https://rustup.rs/), and Visual Studio C++ Build Tools.
+      Guide: https://v2.tauri.app/start/prerequisites/#windows
+   b. Double-click: BUILD-Windows-Installer.bat
+   c. Output installers appear in: src-tauri\target\release\bundle\
+
+   (Alternative: push this folder including .github\workflows\build.yml to GitHub
+    and run Actions -> Build AirGrab AI Desktop Installers -> Run workflow.)
+
+4) RUN AUTOMATED UNIT TESTS
+   - Double-click: RUN-Tests-Windows.bat
+   - Expected: 25/25 passed, 0 failed.

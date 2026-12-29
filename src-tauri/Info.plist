@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+  <key>NSCameraUsageDescription</key>
+  <string>AirGrab AI uses your camera locally for consent-based hand gesture recognition and facial identity verification during file transfers.</string>
+  <key>NSLocalNetworkUsageDescription</key>
+  <string>AirGrab AI discovers nearby compatible AirGrab laptops on your local Wi-Fi network without requiring manual Peer IDs.</string>
+  <key>NSBonjourServices</key>
+  <array>
+    <string>_airgrab._udp</string>
+    <string>_airgrab._tcp</string>
+  </array>
+</dict>
+</plist>

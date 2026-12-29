@@ -1,0 +1,19 @@
+<!doctype html>
+<html lang="en">
+<head><meta charset="utf-8"><title>AirGrab AI Unit Tests</title></head>
+<body>
+<pre id="out">Running...</pre>
+<script type="module">
+  import { runSuite } from './unit/run_unit_tests.js';
+  runSuite().then(summary => {
+    const lines = summary.results.map(r => `${r.status === 'PASS' ? 'PASS' : 'FAIL'} | ${r.name}${r.error ? ' :: ' + r.error : ''}`);
+    lines.push(`TOTAL: ${summary.passed}/${summary.total} PASSED, ${summary.failed} FAILED`);
+    document.getElementById('out').textContent = lines.join('\n');
+    document.title = `TESTS:${summary.passed}/${summary.total}:FAIL:${summary.failed}`;
+  }).catch(e => {
+    document.getElementById('out').textContent = 'RUNNER ERROR: ' + e.stack;
+    document.title = 'TESTS:ERROR';
+  });
+</script>
+</body>
+</html>
