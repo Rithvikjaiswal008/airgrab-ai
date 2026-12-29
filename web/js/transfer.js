@@ -852,7 +852,14 @@ export class TransferEngine {
     // Use File System Access API direct-to-disk streaming when configured
     if (this.store.downloadDirHandle && typeof this.store.downloadDirHandle.getFileHandle === 'function') {
       try {
-        const fh = await this.store.downloadDirHandle.getFileHandle(safeName, { create: true });
+        // Recursively create nested folders when preserving folder transfer structure
+        let dirHandle = this.store.downloadDirHandle;
+        const relParts = sanitizeRelativePath(meta.relativePath || safeName).split('/');
+        const leafName = relParts.pop() || safeName;
+        for (const folderName of relParts) {
+          dirHandle = await dirHandle.getDirectoryHandle(folderName, { create: true });
+        }
+        const fh = await dirHandle.getFileHandle(resolveDuplicateName(leafName, new Set()), { create: true });
         writable = await fh.createWritable();
         savedToDisk = true;
       } catch {
@@ -962,6 +969,25 @@ export class TransferEngine {
   }
 
   // ==================== CONTROLS ====================
+
+  rejectIncoming(reason = 'Transfer rejected by recipient.') {
+    const o = this.incoming;
+    if (!o) return;
+    try { this._sendJSON({ t: 'reject', id: o.id, reason }); } catch {}
+    this.store.addHistory({
+      direction: 'receive',
+      peerName: this.remotePeer?.name,
+      peerOs: this.remotePeer?.os,
+      fileCount: o.manifest.length,
+      fileNames: o.manifest.map(f => f.name),
+      totalBytes: o.totalBytes,
+      status: 'rejected',
+      faceVerified: false,
+      reason,
+    });
+    this._resetTransferState('cancelled', reason);
+    this.notify.notify('Transfer rejected', reason, 'warning');
+  }
 
   pause() {
     if (this.outgoing && this.outgoing.sending && !this.outgoing.paused) {

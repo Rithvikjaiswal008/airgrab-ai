@@ -73,6 +73,7 @@ export class AppStore {
       runtime: env.runtime,
       browser: env.browser,
       arch: env.arch,
+      deviceType: env.deviceType,
       isTauri: env.isTauri,
     };
     safeWriteJSON(DEVICE_KEY, { id: this.device.id, name: this.device.name });
@@ -104,6 +105,10 @@ export class AppStore {
       handedness: '—',
       gestureConfidence: 0,
       holdProgress: 0,
+      palmPos: null, // { x: 0..1, y: 0..1 } mirrored screen-space coordinates for floating file visual
+      pointerPos: null,
+      grabbedVisual: false,
+      targetPeerId: null, // Currently hovered recipient target during palm-release
       faceCount: 0,
       faceStatus: 'Face verification idle',
       faceConfidence: 0,

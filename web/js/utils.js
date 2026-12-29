@@ -157,10 +157,19 @@ export function detectEnvironment() {
   else if (/Safari\//.test(ua)) browser = 'Safari';
 
   const isTauri = typeof window !== 'undefined' && Boolean(window.__TAURI_INTERNALS__ || window.__TAURI__);
-  const runtime = isTauri ? 'Desktop (Tauri)' : `${browser} Web`;
+  const runtime = isTauri ? 'Desktop App' : `${browser} Web`;
   const arch = /arm64|aarch64/i.test(combined) ? 'ARM64' : (/x86_64|win64|wow64/i.test(combined) ? 'x64' : '');
 
-  return { os, osKey, browser, runtime, isTauri, arch };
+  let deviceType = 'Laptop';
+  if (/ipad|tablet/i.test(ua) || (osKey === 'android' && !/mobile/i.test(ua))) {
+    deviceType = 'Tablet';
+  } else if (/iphone|ipod|android.*mobile|mobile/i.test(ua)) {
+    deviceType = 'Mobile';
+  } else if (osKey === 'linux' && !/chromeos/i.test(ua)) {
+    deviceType = 'Desktop';
+  }
+
+  return { os, osKey, browser, runtime, isTauri, arch, deviceType };
 }
 
 export function generateDefaultDeviceName() {

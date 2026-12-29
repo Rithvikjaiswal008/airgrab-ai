@@ -1,147 +1,221 @@
 <!doctype html>
-<html lang="en" data-theme="dark">
+<html lang="en">
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
-  <meta name="theme-color" content="#060b14">
-  <meta name="description" content="AirGrab AI — Grab. Move. Release. Transfer. Touchless cross-platform file transfer using AI hand gestures and facial identity verification.">
+  <meta name="theme-color" content="#f5f7fa">
+  <meta name="description" content="AirGrab AI — Share files through gestures. No cables. No clicks.">
   <meta name="apple-mobile-web-app-capable" content="yes">
-  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent">
-  <title>AirGrab AI — Grab. Move. Release. Transfer.</title>
+  <title>AirGrab AI</title>
   <link rel="manifest" href="manifest.json">
   <link rel="icon" type="image/png" href="icons/icon-96.png">
   <link rel="apple-touch-icon" href="icons/apple-touch-icon.png">
   <link rel="stylesheet" href="styles.css">
 </head>
 <body>
-  <div class="bg-aurora" aria-hidden="true"></div>
-  <div class="sidebar-backdrop" id="sidebar-backdrop"></div>
-
-  <div class="app-shell">
-    <!-- Left Sidebar -->
-    <aside class="sidebar" id="sidebar" aria-label="Primary navigation">
-      <div class="brand">
-        <img src="icons/icon-96.png" alt="AirGrab AI logo" class="brand-icon">
+  <div class="page">
+    <!-- HEADER -->
+    <header class="header">
+      <div class="header-brand">
+        <img src="icons/icon-96.png" alt="AirGrab AI" class="header-logo">
         <div>
-          <div class="brand-name">AirGrab AI</div>
-          <div class="brand-tag">Grab. Move. Release. Transfer.</div>
+          <h1 class="header-title">AirGrab AI</h1>
+          <p class="header-subtitle">Share files through gestures. No cables. No clicks.</p>
         </div>
       </div>
+      <div class="header-actions">
+        <span class="status-pill" id="header-status-pill">
+          <span class="status-dot" id="header-status-dot"></span>
+          <span id="header-status-text">Discovering…</span>
+        </span>
+        <button class="icon-btn" id="btn-install-pwa" title="Install AirGrab App" style="display:none">Install</button>
+        <button class="icon-btn" id="btn-open-drawer" aria-label="Settings and diagnostics" title="Settings & Diagnostics">Settings</button>
+      </div>
+    </header>
 
-      <nav id="sidebar-nav" class="nav-group"></nav>
+    <!-- INCOMING TRANSFER NOTIFICATION (shown only when a device sends a file) -->
+    <div id="incoming-slot" aria-live="polite"></div>
 
-      <div class="sidebar-footer">
-        <button id="install-pwa-btn" class="btn btn-mint btn-sm" style="display:none;width:100%">Install AirGrab App</button>
-        <button id="update-pwa-btn" class="btn btn-primary btn-sm" style="display:none;width:100%">Update Available — Reload</button>
-        <div class="device-self-card">
-          <div class="dot online pulse"></div>
-          <div class="device-self-info">
-            <div class="device-self-name" id="self-device-name">This Device</div>
-            <div class="device-self-sub" id="self-device-os">Detecting…</div>
+    <!-- CONNECTED DEVICE / ONE-TIME TRUST BAR (shown when connected) -->
+    <div id="connection-banner-slot"></div>
+
+    <!-- MAIN 2-COLUMN SECTION: NEARBY DEVICES (LEFT) + LIVE CAMERA (RIGHT) -->
+    <main class="main-grid">
+      <!-- LEFT: NEARBY DEVICES -->
+      <section class="panel" aria-labelledby="heading-devices">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-label" id="heading-devices">NEARBY DEVICES</h2>
+            <p class="panel-meta" id="discovery-meta">Searching supported network…</p>
           </div>
+          <button class="btn btn-quiet btn-sm" id="btn-refresh-devices">Refresh Devices</button>
         </div>
-      </div>
-    </aside>
 
-    <!-- Main Workspace -->
-    <div class="main-area">
-      <header class="topbar">
-        <div class="topbar-left">
-          <button class="btn btn-ghost btn-icon mobile-menu-btn" id="mobile-menu-btn" aria-label="Open menu">☰</button>
-          <h1 class="topbar-title" id="topbar-title">Dashboard</h1>
+        <div id="devices-list" class="devices-list"></div>
+
+        <div class="room-bar">
+          <span class="room-label">Room</span>
+          <input id="room-input" class="input-inline" type="text" maxlength="40" placeholder="local-default" aria-label="Discovery room">
+          <button class="btn btn-quiet btn-sm" id="btn-apply-room">Apply</button>
         </div>
-        <div class="topbar-right">
-          <span class="pill" id="pill-network"><span class="dot"></span> Network</span>
-          <span class="pill" id="pill-discovery"><span class="dot"></span> Discovery</span>
-          <span class="pill" id="pill-camera"><span class="dot"></span> Camera Off</span>
-          <button class="btn btn-ghost btn-icon" id="theme-toggle" title="Toggle dark/light theme" aria-label="Toggle theme">◐</button>
-        </div>
-      </header>
+      </section>
 
-      <main class="content-wrap">
-        <!-- Dynamic SAS Pairing Approval Banner -->
-        <div id="sas-banner-slot"></div>
-        <!-- Dynamic Active Grab / Transfer Banner -->
-        <div id="transfer-banner-slot"></div>
-
-        <!-- Persistent Live Camera Surface (mounted once, moved/resized cleanly across Dashboard & AI Vision) -->
-        <div id="vision-persistent-slot" class="vision-dock-wrap" style="display:none">
-          <div class="card">
-            <div class="card-header">
-              <div>
-                <h2 class="card-title">Live AI Vision</h2>
-                <p class="card-sub" id="vision-subline">Local webcam processing · Raw frames never leave your device</p>
-              </div>
-              <div class="row">
-                <span class="pill" id="vision-fps-pill">0 FPS</span>
-                <span class="pill" id="vision-res-pill">—</span>
-                <button class="btn btn-mint btn-sm" id="btn-cam-start">Start Camera</button>
-                <button class="btn btn-secondary btn-sm" id="btn-cam-stop" disabled>Stop Camera</button>
-              </div>
-            </div>
-
-            <div class="vision-stage mirrored" id="vision-stage">
-              <video id="vision-video" autoplay muted playsinline></video>
-              <canvas id="vision-canvas"></canvas>
-              <div class="vision-empty" id="vision-empty">
-                <strong style="color:#eef4ff;font-size:15px">Camera Inactive</strong>
-                <span style="max-width:340px;font-size:12.5px">Click <b>Start Camera</b> to enable real-time hand gesture recognition and facial identity verification.</span>
-              </div>
-              <div class="vision-hud-top">
-                <span class="hud-chip" id="hud-gesture">No hand</span>
-                <span class="hud-chip" id="hud-face">Face idle</span>
-              </div>
-              <div class="liveness-banner" id="liveness-banner" style="display:none">
-                <div class="liveness-title">Liveness Verification</div>
-                <div class="liveness-text" id="liveness-text">Follow prompt…</div>
-                <div class="progress-track"><div class="progress-fill" id="liveness-bar"></div></div>
-              </div>
-              <div class="vision-hud-bottom">
-                <span class="hud-chip" id="hud-hand-conf">Confidence: —</span>
-                <span class="hud-chip" id="hud-light" style="display:none;color:#fbbf24">Low light warning</span>
-              </div>
-            </div>
-
-            <div class="row-between mt-2" id="vision-controls-bar">
-              <div class="row">
-                <select class="select" id="camera-select" style="width:auto;min-width:170px;padding:6px 10px;font-size:12.5px">
-                  <option value="">Default camera</option>
-                </select>
-                <label class="row" style="font-size:12.5px;color:var(--text-muted);cursor:pointer">
-                  <input type="checkbox" id="mirror-toggle" checked style="accent-color:var(--accent-mint)"> Mirror preview
-                </label>
-              </div>
-              <div class="row">
-                <button class="btn btn-primary btn-sm" id="btn-manual-grab" disabled>Verify &amp; Grab Selected</button>
-                <button class="btn btn-mint btn-sm" id="btn-manual-release" disabled>Verify &amp; Receive</button>
-              </div>
-            </div>
+      <!-- RIGHT: LIVE CAMERA -->
+      <section class="panel" aria-labelledby="heading-camera">
+        <div class="panel-head">
+          <div>
+            <h2 class="panel-label" id="heading-camera">LIVE CAMERA</h2>
+            <p class="panel-meta" id="camera-meta">Processed locally in your browser</p>
+          </div>
+          <div class="btn-group">
+            <button class="btn btn-primary btn-sm" id="btn-cam-start">Start Camera</button>
+            <button class="btn btn-quiet btn-sm" id="btn-cam-stop" style="display:none">Stop</button>
           </div>
         </div>
 
-        <!-- 10 View Panels -->
-        <section class="view-panel active" id="view-dashboard"></section>
-        <section class="view-panel" id="view-send"></section>
-        <section class="view-panel" id="view-receive"></section>
-        <section class="view-panel" id="view-devices"></section>
-        <section class="view-panel" id="view-vision"></section>
-        <section class="view-panel" id="view-history"></section>
-        <section class="view-panel" id="view-diagnostics"></section>
-        <section class="view-panel" id="view-settings"></section>
-        <section class="view-panel" id="view-help"></section>
-        <section class="view-panel" id="view-about"></section>
-      </main>
-    </div>
+        <div class="camera-box mirrored" id="camera-box">
+          <video id="vision-video" autoplay muted playsinline></video>
+          <canvas id="vision-canvas"></canvas>
+
+          <div class="camera-empty" id="camera-empty">
+            <div class="camera-empty-title">Camera Off</div>
+            <div class="camera-empty-sub">Click Start Camera to detect your hand and verify your presence.</div>
+          </div>
+
+          <!-- Floating file visual attached to live hand coordinates -->
+          <div class="camera-float-file" id="camera-float-file" style="display:none">
+            <span id="camera-float-name">File</span>
+          </div>
+
+          <div class="liveness-overlay" id="liveness-banner" style="display:none">
+            <div class="liveness-msg" id="liveness-text">Follow prompt…</div>
+            <div class="progress-track"><div class="progress-fill" id="liveness-bar"></div></div>
+          </div>
+        </div>
+
+        <div class="status-row">
+          <div class="status-item">
+            <span class="status-caption">Verification</span>
+            <span class="status-value" id="cam-verify-status">Camera Off</span>
+          </div>
+          <div class="status-item">
+            <span class="status-caption">Gesture</span>
+            <span class="status-value" id="cam-gesture-status">No hand</span>
+          </div>
+          <div class="status-item">
+            <span class="status-caption">Mode</span>
+            <span class="status-value" id="cam-mode-label">Any Face</span>
+          </div>
+        </div>
+      </section>
+    </main>
+
+    <!-- BOTTOM SECTION: GESTURE TRANSFER AREA -->
+    <section class="panel transfer-panel" aria-labelledby="heading-transfer">
+      <div class="panel-head">
+        <div>
+          <h2 class="panel-label" id="heading-transfer">GESTURE TRANSFER AREA</h2>
+          <p class="panel-meta" id="transfer-subtitle">Select a file or folder, grab with your hand, move palm to a connected device, and release.</p>
+        </div>
+        <div class="step-pills" id="step-pills">
+          <span class="step-pill" data-step="1">1 Select</span>
+          <span class="step-pill" data-step="2">2 Grab</span>
+          <span class="step-pill" data-step="3">3 Move Palm</span>
+          <span class="step-pill" data-step="4">4 Release</span>
+          <span class="step-pill" data-step="5">5 Done</span>
+        </div>
+      </div>
+
+      <!-- Interactive Palm-Tracking Stage -->
+      <div class="stage" id="transfer-stage">
+        <!-- Left zone: File / Folder Selection -->
+        <div class="stage-source" id="dropzone" tabindex="0" role="button" aria-label="Select files or folder">
+          <div class="stage-zone-label">YOUR FILE</div>
+          <div id="selected-summary" class="selected-summary">
+            <div class="drop-prompt">Drop a file or folder here</div>
+            <div class="drop-sub">Preserves folder structure when supported</div>
+          </div>
+          <div class="btn-group mt-10">
+            <button type="button" class="btn btn-quiet btn-sm" id="btn-pick-files">Choose Files</button>
+            <button type="button" class="btn btn-quiet btn-sm" id="btn-pick-folder">Choose Folder</button>
+            <button type="button" class="btn btn-ghost btn-sm" id="btn-clear-files" style="display:none">Cancel / Reset</button>
+          </div>
+        </div>
+
+        <!-- Floating File Element that follows detected palm position -->
+        <div class="floating-file" id="floating-file" style="display:none">
+          <div class="floating-file-dot"></div>
+          <div class="floating-file-meta">
+            <div class="floating-file-name" id="floating-file-name">Selected file</div>
+            <div class="floating-file-sub" id="floating-file-sub">Move palm toward recipient</div>
+          </div>
+        </div>
+
+        <!-- Right zone: Connected Recipient Drop Target -->
+        <div class="stage-targets" id="stage-targets">
+          <div class="stage-zone-label">RECIPIENT DEVICE</div>
+          <div id="recipient-target-slot"></div>
+        </div>
+      </div>
+
+      <!-- Transfer Status & Progress Bar -->
+      <div class="transfer-footer">
+        <div class="transfer-metrics">
+          <div>
+            <span class="status-caption">Grab</span>
+            <strong id="meta-grab-status">Waiting for file</strong>
+          </div>
+          <div>
+            <span class="status-caption">Recipient</span>
+            <strong id="meta-recipient">None connected</strong>
+          </div>
+          <div>
+            <span class="status-caption">Release</span>
+            <strong id="meta-release-status">Ready</strong>
+          </div>
+          <div class="transfer-actions">
+            <button class="btn btn-primary btn-sm" id="btn-action-grab" disabled>Grab &amp; Verify</button>
+            <button class="btn btn-danger btn-sm" id="btn-action-cancel" style="display:none">Cancel</button>
+          </div>
+        </div>
+
+        <div class="progress-wrap">
+          <div class="progress-track"><div class="progress-fill" id="transfer-progress-bar"></div></div>
+          <div class="progress-caption">
+            <span id="transfer-message">Ready. Connect to a nearby device to begin.</span>
+            <span id="transfer-pct">0%</span>
+          </div>
+        </div>
+
+        <!-- Completed Received Files -->
+        <div id="received-slot" class="received-slot"></div>
+      </div>
+    </section>
+
+    <footer class="footer">
+      <span id="self-device-label">This device</span>
+      <span>End-to-end encrypted WebRTC · Direct device-to-device transfer</span>
+    </footer>
   </div>
 
-  <!-- Hidden File & Folder Inputs -->
+  <!-- Slide-Over Drawer for Settings, History & Diagnostics (keeps main page minimal!) -->
+  <div class="drawer-backdrop" id="drawer-backdrop"></div>
+  <aside class="drawer" id="drawer" aria-label="Settings and diagnostics">
+    <div class="drawer-head">
+      <h2>Settings &amp; Diagnostics</h2>
+      <button class="btn btn-quiet btn-sm" id="btn-close-drawer">Close</button>
+    </div>
+    <div class="drawer-body" id="drawer-body"></div>
+  </aside>
+
+  <!-- Hidden File & Folder Pickers -->
   <input type="file" id="input-files" multiple hidden>
   <input type="file" id="input-folder" webkitdirectory directory multiple hidden>
 
-  <!-- Toast Notifications -->
+  <!-- Minimal Toast Stack -->
   <div id="toast-container" aria-live="polite"></div>
 
-  <!-- Optional AI Vision Libraries (loaded asynchronously, cached by SW after first load) -->
+  <!-- AI Vision Libraries (cached by Service Worker after first load) -->
   <script defer src="https://cdn.jsdelivr.net/npm/@mediapipe/hands@0.4.1675469240/hands.js"></script>
   <script defer src="https://cdn.jsdelivr.net/npm/face-api.js@0.22.2/dist/face-api.min.js"></script>
 

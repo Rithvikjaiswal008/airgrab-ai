@@ -40,6 +40,9 @@ export class VisionManager {
     this.cameras = [];
     this._loopBusy = false;
     this.onPointerGesture = null; // Callback when pointing at files
+    this.onPalmUpdate = null; // Callback (palmPos, gesture, frameRes) for floating file & target hit-test
+    this.onGestureGrab = null; // Optional UI hook when user grabs selected file
+    this.onGestureRelease = null; // Optional UI hook when user releases palm over target
   }
 
   attachElements(videoEl, canvasEl) {
@@ -267,6 +270,18 @@ export class VisionManager {
         patch.handedness = handRes.handedness;
         patch.gestureConfidence = Math.round(handRes.stable.confidence * 100);
         patch.holdProgress = handRes.stable.holdProgress;
+        if (handRes.classification?.palmCenter) {
+          const mirrored = this.store.settings.mirrorPreview !== false;
+          const rawP = handRes.classification.palmCenter;
+          patch.palmPos = {
+            x: Math.max(0, Math.min(1, mirrored ? 1 - rawP.x : rawP.x)),
+            y: Math.max(0, Math.min(1, rawP.y)),
+          };
+        } else {
+          patch.palmPos = null;
+        }
+      } else {
+        patch.palmPos = null;
       }
       if (this.faceVerifier.ready) {
         patch.faceCount = this.lastFaceResult ? this.lastFaceResult.count : 0;
@@ -283,6 +298,10 @@ export class VisionManager {
       }
       this.store.setVision(patch);
 
+      if (this.onPalmUpdate) {
+        this.onPalmUpdate(patch.palmPos, handRes?.stable?.gesture || GESTURES.NONE, handRes);
+      }
+
       // Gesture-driven actions (guarded by stabilization, cooldown, consent, & state)
       if (handRes && !this.verifying) {
         const g = handRes.stable.gesture;
@@ -296,10 +315,14 @@ export class VisionManager {
             this.transfer.cancel('Cancelled via two-finger gesture.');
           } else if (g === GESTURES.FIST && this.store.selectedFiles.length > 0 && !this.transfer.outgoing && !this.transfer.incoming && !this.transfer.receiving) {
             this.handTracker.markTriggered();
-            this._triggerGrabFlow();
+            if (this.onGestureGrab) this.onGestureGrab();
+            else this._triggerGrabFlow();
           } else if (g === GESTURES.OPEN_PALM && this.transfer.incoming && !this.transfer.receiving) {
             this.handTracker.markTriggered();
             this._triggerReleaseFlow();
+          } else if (g === GESTURES.OPEN_PALM && this.store.vision.grabbedVisual && this.store.selectedFiles.length > 0 && !this.transfer.outgoing && this.onGestureRelease) {
+            this.handTracker.markTriggered();
+            this.onGestureRelease();
           }
         }
       }
