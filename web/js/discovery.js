@@ -4,18 +4,41 @@
  * AirGrab AI — Automatic Nearby Device Discovery & WebRTC Signaling Engine
  *
  * ZERO manual Peer ID entry required in normal usage.
- * Supports three real discovery transports simultaneously (with duplicate prevention):
- *   1. Local/Hosted WebSocket Signaling Server (auto-discovers devices on same Wi-Fi/hotspot or workspace).
- *   2. Native Tauri UDP/mDNS LAN Discovery (when running inside the Tauri desktop app).
- *   3. Same-Host BroadcastChannel Discovery (real open AirGrab tabs/windows on the same machine).
+ * Supports four real discovery transports simultaneously (with duplicate prevention):
+ *   1. Native Tauri UDP/mDNS LAN Discovery (when running inside the Tauri desktop app).
+ *   2. Local/Custom WebSocket Signaling Server (`server/server.js`, auto on localhost/custom URL).
+ *   3. Public MQTT-over-WebSocket Relay (`wss://broker.emqx.io:8084/mqtt` / fallback HiveMQ)
+ *      so ANY two laptops opening the static HTTPS GitHub Pages link automatically discover
+ *      each other using a SHA-256-hashed workspace room — zero server & zero Peer IDs!
+ *   4. Same-Host BroadcastChannel Discovery (real open AirGrab tabs/windows on the same machine).
  *
+ * PRIVACY: Only minimal device metadata & WebRTC SDP/ICE signaling traverse discovery relays.
+ * File contents and temporary facial embeddings travel strictly peer-to-peer over DTLS WebRTC.
  * NEVER generates fake or hardcoded devices.
  */
 
-const HEARTBEAT_MS = 8000;
+import { MqttLiteClient } from './mqtt-lite.js';
+import { sha256StringSync } from './sha256.js';
+
+const HEARTBEAT_MS = 6000;
 const STALE_TIMEOUT_MS = 22000;
 const RECONNECT_MIN_MS = 1500;
 const RECONNECT_MAX_MS = 15000;
+
+const PUBLIC_MQTT_BROKERS = [
+  'wss://broker.emqx.io:8084/mqtt',
+  'wss://broker.hivemq.com:8884/mqtt',
+];
+
+const STATIC_HOSTS = new Set(['github.io', 'pages.dev', 'netlify.app', 'vercel.app']);
+
+function isStaticHost(hostname) {
+  if (!hostname) return false;
+  for (const suffix of STATIC_HOSTS) {
+    if (hostname === suffix || hostname.endsWith('.' + suffix)) return true;
+  }
+  return false;
+}
 
 export class DiscoveryManager {
   constructor(store, callbacks = {}) {
@@ -29,6 +52,15 @@ export class DiscoveryManager {
     this.ws = null;
     this.wsUrl = '';
     this.wsConnected = false;
+
+    this.mqtt = null;
+    this.mqttConnected = false;
+    this.mqttBroker = '';
+    this.mqttBrokerIdx = 0;
+    this.mqttReconnectTimer = null;
+    this.mqttTopicBase = '';
+    this.lastMqttError = null;
+
     this.reconnectDelay = RECONNECT_MIN_MS;
     this.reconnectTimer = null;
     this.heartbeatTimer = null;
@@ -37,6 +69,16 @@ export class DiscoveryManager {
     this.tauriUnlisten = null;
     this.destroyed = false;
     this.lastWsError = null;
+    this._unloadBound = () => this.sendBye();
+  }
+
+  getWorkspace() {
+    return (this.store.settings.workspace || 'local-default').trim().toLowerCase().slice(0, 40) || 'local-default';
+  }
+
+  _computeTopicBase() {
+    const hash = sha256StringSync('airgrab-room-v2:' + this.getWorkspace()).slice(0, 20);
+    return `airgrab/v2/${hash}`;
   }
 
   getSelfInfo(fingerprint = null) {
@@ -49,7 +91,7 @@ export class DiscoveryManager {
       runtime: d.runtime,
       browser: d.browser,
       arch: d.arch,
-      workspace: (this.store.settings.workspace || 'local-default').trim().toLowerCase(),
+      workspace: this.getWorkspace(),
       fingerprint: fingerprint || this._fingerprint || null,
       capabilities: ['webrtc-dc', 'sha256-stream', 'face-verify', 'hand-gestures'],
       lastSeen: Date.now(),
@@ -64,9 +106,16 @@ export class DiscoveryManager {
 
   start() {
     this.destroyed = false;
+    this.mqttTopicBase = this._computeTopicBase();
+
     this._startBroadcastChannel();
     this._startTauriDiscovery();
     this._connectWebSocket();
+    this._connectMqtt();
+
+    if (typeof window !== 'undefined') {
+      window.addEventListener('beforeunload', this._unloadBound);
+    }
 
     this.heartbeatTimer = setInterval(() => {
       this.announce();
@@ -79,18 +128,25 @@ export class DiscoveryManager {
 
   stop() {
     this.destroyed = true;
+    this.sendBye();
+    if (typeof window !== 'undefined') {
+      window.removeEventListener('beforeunload', this._unloadBound);
+    }
     clearInterval(this.heartbeatTimer);
     clearInterval(this.pruneTimer);
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.mqttReconnectTimer);
     if (this.ws) {
       try { this.ws.close(1000, 'shutdown'); } catch {}
       this.ws = null;
     }
+    if (this.mqtt) {
+      this.mqtt.close();
+      this.mqtt = null;
+      this.mqttConnected = false;
+    }
     if (this.broadcast) {
-      try {
-        this.broadcast.postMessage({ type: 'bye', id: this.store.device.id });
-        this.broadcast.close();
-      } catch {}
+      try { this.broadcast.close(); } catch {}
       this.broadcast = null;
     }
     if (this.tauriUnlisten) {
@@ -99,15 +155,40 @@ export class DiscoveryManager {
     }
   }
 
+  sendBye() {
+    const byeMsg = { type: 'bye', id: this.store.device.id };
+    if (this.mqtt && this.mqttConnected && this.mqttTopicBase) {
+      try { this.mqtt.publish(`${this.mqttTopicBase}/presence`, byeMsg); } catch {}
+    }
+    if (this.broadcast) {
+      try { this.broadcast.postMessage(byeMsg); } catch {}
+    }
+  }
+
   restart() {
+    this.sendBye();
+    this.devices.clear();
+    this._notifyDevices();
+
     clearTimeout(this.reconnectTimer);
+    clearTimeout(this.mqttReconnectTimer);
     this.reconnectDelay = RECONNECT_MIN_MS;
+    this.mqttTopicBase = this._computeTopicBase();
+
     if (this.ws) {
       try { this.ws.close(); } catch {}
       this.ws = null;
     }
     this.wsConnected = false;
+
+    if (this.mqtt) {
+      this.mqtt.close();
+      this.mqtt = null;
+      this.mqttConnected = false;
+    }
+
     this._connectWebSocket();
+    this._connectMqtt();
     this.announce();
   }
 
@@ -119,7 +200,8 @@ export class DiscoveryManager {
       return (location.protocol === 'https:' ? 'wss://' : 'ws://') + custom.replace(/\/$/, '') + '/ws';
     }
     if (typeof location === 'undefined' || !location.host) return '';
-    // Only auto-attempt same-origin WebSocket when served over HTTP(S)
+    // Static HTTPS hosts (e.g. GitHub Pages) don't run a /ws backend — skip noisy failing probe!
+    if (isStaticHost(location.hostname)) return '';
     if (location.protocol === 'http:' || location.protocol === 'https:') {
       const proto = location.protocol === 'https:' ? 'wss:' : 'ws:';
       return `${proto}//${location.host}/ws`;
@@ -144,7 +226,7 @@ export class DiscoveryManager {
         if (ws.readyState === WebSocket.CONNECTING) {
           try { ws.close(); } catch {}
         }
-      }, 6000);
+      }, 5000);
 
       ws.onopen = () => {
         clearTimeout(connectTimeout);
@@ -182,6 +264,83 @@ export class DiscoveryManager {
     }
   }
 
+  async _connectMqtt() {
+    if (this.destroyed || this.wsConnected) return;
+    if (typeof WebSocket === 'undefined') return;
+    // Don't double-connect if user set a custom local WebSocket server that's actively connecting
+    const brokerUrl = PUBLIC_MQTT_BROKERS[this.mqttBrokerIdx % PUBLIC_MQTT_BROKERS.length];
+    this.mqttBroker = brokerUrl;
+
+    if (this.mqtt) {
+      this.mqtt.close();
+      this.mqtt = null;
+    }
+
+    const topicBase = this.mqttTopicBase;
+    const client = new MqttLiteClient(brokerUrl, {
+      clientId: `ag-${this.store.device.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 18)}`,
+      onConnect: () => {
+        if (this.destroyed || this.mqtt !== client) return;
+        this.mqttConnected = true;
+        this.lastMqttError = null;
+        client.subscribe(`${topicBase}/presence`);
+        client.subscribe(`${topicBase}/sig/${this.store.device.id}`);
+        // Announce presence immediately (and reply-request so peers already in room answer!)
+        client.publish(`${topicBase}/presence`, { type: 'announce', reply: false, device: this.getSelfInfo() });
+        this._emitStatus();
+      },
+      onMessage: (topic, raw) => {
+        let msg;
+        try { msg = JSON.parse(raw); } catch { return; }
+        if (!msg || typeof msg !== 'object') return;
+        if (topic.endsWith('/presence')) {
+          if (msg.id === this.store.device.id || msg.device?.id === this.store.device.id) return;
+          if (msg.type === 'announce' && msg.device) {
+            if (msg.device.workspace && msg.device.workspace !== this.getWorkspace()) return;
+            this._upsertDevice(msg.device, 'cloud-mqtt');
+            this._notifyDevices();
+            if (!msg.reply) {
+              client.publish(`${topicBase}/presence`, { type: 'announce', reply: true, device: this.getSelfInfo() });
+            }
+          } else if (msg.type === 'bye' && msg.id) {
+            this._removeDevice(msg.id, 'cloud-mqtt');
+          }
+        } else if (topic.endsWith(`/sig/${this.store.device.id}`)) {
+          if (msg.type === 'signal' && msg.from && msg.from !== this.store.device.id && msg.payload) {
+            this.onSignal({
+              from: msg.from,
+              payload: msg.payload,
+              via: 'cloud-mqtt',
+              fromDevice: msg.fromDevice || this.devices.get(msg.from) || null,
+            });
+          }
+        }
+      },
+      onClose: () => {
+        if (this.mqtt !== client) return;
+        this.mqttConnected = false;
+        this._emitStatus();
+        if (!this.destroyed) {
+          this.mqttBrokerIdx++;
+          this.mqttReconnectTimer = setTimeout(() => this._connectMqtt(), 3000);
+        }
+      },
+    });
+
+    this.mqtt = client;
+    try {
+      await client.connect(7000);
+    } catch (e) {
+      this.mqttConnected = false;
+      this.lastMqttError = e.message;
+      this._emitStatus();
+      if (!this.destroyed) {
+        this.mqttBrokerIdx++;
+        this.mqttReconnectTimer = setTimeout(() => this._connectMqtt(), 4500);
+      }
+    }
+  }
+
   _handleServerMessage(msg) {
     if (!msg || typeof msg !== 'object') return;
     if (msg.type === 'peers' && Array.isArray(msg.peers)) {
@@ -205,9 +364,9 @@ export class DiscoveryManager {
         const msg = e.data;
         if (!msg || msg.id === this.store.device.id || msg.from === this.store.device.id) return;
         if (msg.type === 'announce' && msg.device) {
+          if (msg.device.workspace && msg.device.workspace !== this.getWorkspace()) return;
           this._upsertDevice(msg.device, 'same-host');
           this._notifyDevices();
-          // Respond directly so newly opened tab sees us immediately
           if (!msg.reply) {
             this.broadcast.postMessage({ type: 'announce', reply: true, device: this.getSelfInfo() });
           }
@@ -245,6 +404,9 @@ export class DiscoveryManager {
     if (this.ws && this.ws.readyState === WebSocket.OPEN) {
       try { this.ws.send(JSON.stringify({ type: 'heartbeat', device: info })); } catch {}
     }
+    if (this.mqtt && this.mqttConnected && this.mqttTopicBase) {
+      try { this.mqtt.publish(`${this.mqttTopicBase}/presence`, { type: 'announce', reply: false, device: info }); } catch {}
+    }
     if (this.broadcast) {
       try { this.broadcast.postMessage({ type: 'announce', reply: false, device: info }); } catch {}
     }
@@ -252,45 +414,44 @@ export class DiscoveryManager {
 
   sendSignal(targetId, payload) {
     const dev = this.devices.get(targetId);
-    const via = dev?.via || (this.wsConnected ? 'lan-ws' : 'same-host');
+    const via = dev?.via || (this.wsConnected ? 'lan-ws' : (this.mqttConnected ? 'cloud-mqtt' : 'same-host'));
 
     if (via === 'same-host' && this.broadcast) {
-      this.broadcast.postMessage({
-        type: 'signal',
-        from: this.store.device.id,
-        to: targetId,
-        payload,
-      });
+      this.broadcast.postMessage({ type: 'signal', from: this.store.device.id, to: targetId, payload });
       return true;
     }
 
-    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
-      this.ws.send(JSON.stringify({
+    if (via === 'lan-ws' && this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'signal', to: targetId, payload }));
+      return true;
+    }
+
+    if (this.mqtt && this.mqttConnected && this.mqttTopicBase) {
+      return this.mqtt.publish(`${this.mqttTopicBase}/sig/${targetId}`, {
         type: 'signal',
-        to: targetId,
+        from: this.store.device.id,
+        fromDevice: this.getSelfInfo(),
         payload,
-      }));
+      });
+    }
+
+    if (this.ws && this.ws.readyState === WebSocket.OPEN) {
+      this.ws.send(JSON.stringify({ type: 'signal', to: targetId, payload }));
       return true;
     }
 
     if (this.broadcast) {
-      this.broadcast.postMessage({
-        type: 'signal',
-        from: this.store.device.id,
-        to: targetId,
-        payload,
-      });
+      this.broadcast.postMessage({ type: 'signal', from: this.store.device.id, to: targetId, payload });
       return true;
     }
 
-    throw new Error('No signaling transport available. Start AirGrab signaling server or open on the same host.');
+    throw new Error('No signaling transport connected yet. Check your internet/Wi-Fi connection and retry.');
   }
 
   _upsertDevice(raw, via) {
     if (!raw || typeof raw.id !== 'string' || raw.id === this.store.device.id) return;
     const prev = this.devices.get(raw.id);
-    // Prefer WebSocket / native LAN transport over BroadcastChannel for duplicate prevention
-    const priority = { 'native-mdns': 3, 'lan-ws': 2, 'same-host': 1 };
+    const priority = { 'native-mdns': 4, 'lan-ws': 3, 'cloud-mqtt': 2, 'same-host': 1 };
     const chosenVia = prev && (priority[prev.via] || 0) > (priority[via] || 0) ? prev.via : via;
 
     this.devices.set(raw.id, {
@@ -343,12 +504,14 @@ export class DiscoveryManager {
     let status;
     if (this.wsConnected) {
       status = { mode: 'lan-ws', connected: true, label: 'LAN Signaling Active', url: this.wsUrl };
+    } else if (this.mqttConnected) {
+      status = { mode: 'cloud-mqtt', connected: true, label: 'Live Relay Discovery Active', url: this.mqttBroker };
     } else if (this.broadcast) {
       status = {
         mode: 'same-host',
         connected: true,
-        label: this.lastWsError ? 'Local Tab Discovery (LAN server offline)' : 'Same-Host Auto-Discovery Active',
-        url: this.wsUrl,
+        label: this.lastMqttError ? 'Same-Host Only (Relay connecting…)' : 'Connecting to Live Discovery…',
+        url: this.mqttBroker || this.wsUrl,
       };
     } else {
       status = { mode: 'offline', connected: false, label: 'Discovery Offline', url: this.wsUrl };
@@ -359,7 +522,10 @@ export class DiscoveryManager {
   }
 
   async pingServer() {
-    if (!this.wsUrl) return { ok: false, error: 'No signaling URL configured' };
+    if (this.mqttConnected && !this.wsUrl) {
+      return { ok: true, latency: 0, data: { mode: 'cloud-mqtt', broker: this.mqttBroker, clients: this.devices.size + 1 } };
+    }
+    if (!this.wsUrl) return { ok: false, error: 'Connecting to live relay…' };
     const httpUrl = this.wsUrl.replace(/^ws/i, 'http').replace(/\/ws\/?$/, '/health');
     const start = performance.now();
     try {

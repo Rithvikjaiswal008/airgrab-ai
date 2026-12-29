@@ -522,8 +522,13 @@ class AirGrabApp {
         this.notify.notify('Device removed', 'Removed from trusted devices list.', 'info');
       } else if (action === 'rescan') {
         this.discovery.announce();
-        if (!this.discovery.wsConnected) this.discovery.restart();
+        if (!this.discovery.wsConnected && !this.discovery.mqttConnected) this.discovery.restart();
         this.notify.notify('Scanning…', 'Broadcasted presence to nearby compatible devices.', 'info', { duration: 2200 });
+      } else if (action === 'apply-room') {
+        const room = ($('quick-workspace')?.value || '').trim() || 'local-default';
+        this.store.updateSettings({ workspace: room });
+        this.discovery.restart();
+        this.notify.notify('Room updated', `Discovering devices in room "${room}".`, 'success');
       } else if (action === 'grant-consent') {
         this.store.updateSettings({ biometricConsent: true });
         this.notify.notify('Consent enabled', 'You can revoke this anytime in Settings.', 'success');

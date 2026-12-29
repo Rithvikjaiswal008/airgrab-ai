@@ -20,6 +20,7 @@ async function runSuite() {
   const { classifyHandLandmarks, GestureStabilizer, GESTURES } = await import('../../web/js/vision/gesture-classifier.js');
   const { computeEAR, estimateHeadPose, evaluateFaceAlignment, compareEmbeddings, LivenessSession, computeLuminance, computeTextureVariance } = await import('../../web/js/vision/liveness.js');
   const { ReplayCache, RateLimiter, deriveSASCode, wipeBiometricTemplate, SessionSecurity } = await import('../../web/js/security.js');
+  const mqttLite = typeof TextEncoder !== 'undefined' ? await import('../../web/js/mqtt-lite.js') : null;
 
   const results = [];
   let passed = 0;
@@ -242,6 +243,20 @@ async function runSuite() {
     assert(enc.alg === 'AES-256-GCM');
     const dec = await bob.decryptSensitive(enc);
     assert(dec.sid === 'abc' && dec.desc[1] === 0.2);
+  });
+
+  // ---- 6. MQTT-over-WS Codec ----
+  await test('MQTT 3.1.1 CONNECT/SUBSCRIBE/PUBLISH codec round-trip', () => {
+    if (!mqttLite) return;
+    const conn = mqttLite.buildConnectPacket('ag-test-123', 25);
+    assert(conn[0] === 0x10 && conn.length > 10, 'Invalid CONNECT packet');
+    const sub = mqttLite.buildSubscribePacket(42, 'airgrab/v2/room/presence', 0);
+    assert(sub[0] === 0x82 && sub[2] === 0 && sub[3] === 42, 'Invalid SUBSCRIBE packet');
+    const pub = mqttLite.buildPublishPacket('airgrab/v2/room/presence', '{"ok":true}');
+    const parsed = mqttLite.parseIncomingPackets(pub);
+    assert(parsed.packets.length === 1 && parsed.remaining.length === 0, 'PUBLISH parse failed');
+    assert(parsed.packets[0].topic === 'airgrab/v2/room/presence');
+    assert(JSON.parse(parsed.packets[0].message).ok === true);
   });
 
   return { passed, failed, total: passed + failed, results };

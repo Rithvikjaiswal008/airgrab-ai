@@ -9,7 +9,7 @@
  *   - NEVER caches WebSocket signaling responses, biometric data, or user file transfers.
  */
 
-const SHELL_CACHE = 'airgrab-shell-v2';
+const SHELL_CACHE = 'airgrab-shell-v3';
 const MODEL_CACHE = 'airgrab-models-v2';
 
 const APP_SHELL = [
@@ -27,6 +27,7 @@ const APP_SHELL = [
   './js/utils.js',
   './js/security.js',
   './js/notifications.js',
+  './js/mqtt-lite.js',
   './js/discovery.js',
   './js/transfer.js',
   './js/diagnostics.js',

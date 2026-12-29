@@ -61,7 +61,7 @@ export function renderDeviceCards(store, connectedPeerId) {
   return `<div class="grid-devices">${store.nearbyDevices.map(dev => {
     const isConn = connectedPeerId === dev.id && (store.connectionState === 'trusted' || store.connectionState === 'awaiting-approval' || store.connectionState === 'connecting');
     const isTrusted = store.isTrusted(dev.id);
-    const viaLabel = dev.via === 'native-mdns' ? 'LAN mDNS' : (dev.via === 'lan-ws' ? 'Wi-Fi LAN' : 'Same Host');
+    const viaLabel = dev.via === 'native-mdns' ? 'LAN mDNS' : (dev.via === 'lan-ws' ? 'Wi-Fi LAN' : (dev.via === 'cloud-mqtt' ? 'Live Relay' : 'Same Host'));
     return `
       <div class="device-card ${isConn ? 'connected' : ''}">
         <div class="device-head">
@@ -317,9 +317,15 @@ export function renderDevicesView(store) {
       <div class="card-header">
         <div>
           <h2 class="card-title">${getIcon('radar', 18)} Automatic Nearby Discovery</h2>
-          <p class="card-sub">Status: <b>${escapeHTML(store.discoveryStatus.label)}</b> · Workspace: <span class="mono">${escapeHTML(store.settings.workspace)}</span></p>
+          <p class="card-sub">Status: <b>${escapeHTML(store.discoveryStatus.label)}</b> · Room: <span class="mono">${escapeHTML(store.settings.workspace)}</span></p>
         </div>
         <button class="btn btn-secondary btn-sm" data-action="rescan">${getIcon('refresh', 14)} Refresh Scan</button>
+      </div>
+      <div class="row mb-2" style="gap:8px;flex-wrap:wrap;padding:10px 12px;border-radius:12px;background:var(--bg-input);border:1px solid var(--border)">
+        <span style="font-size:12.5px;color:var(--text-muted)">Discovery Room:</span>
+        <input class="input" id="quick-workspace" style="max-width:220px;padding:6px 10px;font-size:12.5px" value="${escapeHTML(store.settings.workspace)}" placeholder="e.g. home-wifi">
+        <button class="btn btn-primary btn-sm" data-action="apply-room">Switch Room</button>
+        <span class="text-soft" style="font-size:11.5px">Devices using the same room automatically see each other (use a private name on public Wi-Fi).</span>
       </div>
       ${renderDeviceCards(store, store.connectedPeerId)}
     </div>

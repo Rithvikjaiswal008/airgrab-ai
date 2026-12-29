@@ -234,8 +234,21 @@ export class DiagnosticsRunner {
       }
 
       case 'signaling': {
+        if (this.discovery.wsConnected) {
+          const ping = await this.discovery.pingServer();
+          if (ping.ok) {
+            return { status: 'PASS', detail: `LAN signaling reachable (${ping.latency}ms) · ${ping.data?.clients ?? '?'} client(s).`, suggestion: '' };
+          }
+        }
+        if (this.discovery.mqttConnected) {
+          return {
+            status: 'PASS',
+            detail: `Live Relay connected (${this.discovery.mqttBroker}) · ${this.store.nearbyDevices.length} peer(s) visible in room "${this.discovery.getWorkspace()}".`,
+            suggestion: '',
+          };
+        }
         if (!this.discovery.wsUrl) {
-          return { status: 'NOT TESTED', detail: 'No HTTP/WebSocket signaling URL configured (same-host tab discovery active).', suggestion: 'Start server with `npm start` or set a signaling URL in Settings.' };
+          return { status: 'WARNING', detail: 'Connecting to live relay broker…', suggestion: 'Check internet access or wait a few seconds and re-run diagnostics.' };
         }
         const ping = await this.discovery.pingServer();
         if (ping.ok) {
