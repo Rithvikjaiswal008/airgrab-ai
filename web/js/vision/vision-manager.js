@@ -268,14 +268,18 @@ export class VisionManager {
         patch.gestureConfidence = Math.round(handRes.stable.confidence * 100);
         patch.holdProgress = handRes.stable.holdProgress;
       }
-      if (this.lastFaceResult) {
-        patch.faceCount = this.lastFaceResult.count;
-        patch.faceConfidence = this.lastFaceResult.score;
-        patch.faceAligned = Boolean(this.lastFaceResult.alignment?.aligned);
-        patch.alignmentMessage = this.lastFaceResult.alignment?.message || '';
-        if (this.lastFaceResult.count === 0) patch.faceStatus = 'Face not visible';
-        else if (this.lastFaceResult.count > 1) patch.faceStatus = `Multiple faces (${this.lastFaceResult.count})`;
-        else patch.faceStatus = patch.faceAligned ? 'Single face ready' : 'Align face in frame';
+      if (this.faceVerifier.ready) {
+        patch.faceCount = this.lastFaceResult ? this.lastFaceResult.count : 0;
+        if (this.lastFaceResult) {
+          patch.faceConfidence = this.lastFaceResult.score;
+          patch.faceAligned = Boolean(this.lastFaceResult.alignment?.aligned);
+          patch.alignmentMessage = this.lastFaceResult.alignment?.message || '';
+          if (this.lastFaceResult.count === 0) patch.faceStatus = 'Face not visible';
+          else if (this.store.settings.faceMode === 'strict' && this.lastFaceResult.count > 1) patch.faceStatus = `Multiple faces (${this.lastFaceResult.count})`;
+          else patch.faceStatus = this.store.settings.faceMode === 'any'
+            ? 'Face detected (Any Face Mode)'
+            : (patch.faceAligned ? 'Single face ready' : 'Align face in frame');
+        }
       }
       this.store.setVision(patch);
 
@@ -312,27 +316,33 @@ export class VisionManager {
     if (!this.transfer.isTrustedConnection) {
       return this.notify.notify('No trusted device connected', 'Click a discovered device card to connect and trust it first.', 'warning');
     }
-    if (!this.store.settings.biometricConsent) {
-      return this.notify.notify('Consent required', 'Enable explicit biometric consent before grabbing files.', 'warning');
+    const mode = this.store.settings.faceMode === 'strict' ? 'strict' : 'any';
+    if (mode === 'strict' && !this.store.settings.biometricConsent) {
+      return this.notify.notify('Consent required', 'Enable explicit biometric consent for Strict Same-Person mode.', 'warning');
     }
     if (!this.faceVerifier.ready) {
-      return this.notify.notify('Face model unavailable', 'Face recognition model is required to bind your identity to the transfer.', 'error');
+      return this.notify.notify('Face model loading', 'Wait a moment for face detection to finish loading.', 'warning');
     }
 
     this.verifying = true;
-    this.store.setVision({ livenessActive: true, livenessInstruction: 'Starting sender verification…', livenessProgress: 0 });
     try {
-      const { embedding, score } = await this.faceVerifier.verifyLiveAndExtract(this.videoEl, (u) => {
-        this.store.setVision({
-          livenessActive: u.livenessActive,
-          livenessInstruction: u.instruction,
-          livenessProgress: u.progress,
+      if (mode === 'any') {
+        this.store.setVision({ livenessActive: true, livenessInstruction: 'Detecting face presence…', livenessProgress: 0.5 });
+        const pres = await this.faceVerifier.verifyFacePresence(this.videoEl, 4500, (u) => {
+          this.store.setVision({ livenessActive: u.livenessActive, livenessInstruction: u.instruction, livenessProgress: u.progress });
         });
-      });
-      this.store.setVision({ faceConfidence: score, verified: true, faceStatus: 'Sender identity verified' });
-      await this.transfer.grabAndOffer(embedding);
+        this.store.setVision({ faceConfidence: pres.score, verified: true, faceStatus: 'Face present — grabbed! (Any Face mode)' });
+        await this.transfer.grabAndOffer(null, this.store.selectedFiles, 'any');
+      } else {
+        this.store.setVision({ livenessActive: true, livenessInstruction: 'Starting sender identity verification…', livenessProgress: 0 });
+        const { embedding, score } = await this.faceVerifier.verifyLiveAndExtract(this.videoEl, (u) => {
+          this.store.setVision({ livenessActive: u.livenessActive, livenessInstruction: u.instruction, livenessProgress: u.progress });
+        });
+        this.store.setVision({ faceConfidence: score, verified: true, faceStatus: 'Sender identity verified' });
+        await this.transfer.grabAndOffer(embedding, this.store.selectedFiles, 'strict');
+      }
     } catch (e) {
-      this.notify.notify('Sender verification failed', e.message, 'error');
+      this.notify.notify('Grab check failed', e.message, 'error');
       this.store.setVision({ faceStatus: e.message, verified: false });
     } finally {
       this.verifying = false;
@@ -341,31 +351,37 @@ export class VisionManager {
   }
 
   async _triggerReleaseFlow() {
-    if (!this.store.settings.biometricConsent) {
+    const incomingMode = this.transfer.incoming?.mode || this.store.settings.faceMode || 'any';
+    if (incomingMode === 'strict' && !this.store.settings.biometricConsent) {
       return this.notify.notify('Consent required', 'Enable biometric consent to verify your identity.', 'warning');
     }
     if (!this.faceVerifier.ready) {
-      return this.notify.notify('Face model unavailable', 'Cannot verify recipient identity without face recognition model.', 'error');
+      return this.notify.notify('Face model loading', 'Wait a moment for face detection to finish loading.', 'warning');
     }
 
     this.verifying = true;
-    this.store.setVision({ livenessActive: true, livenessInstruction: 'Starting recipient verification…', livenessProgress: 0 });
     try {
-      const { embedding, score } = await this.faceVerifier.verifyLiveAndExtract(this.videoEl, (u) => {
-        this.store.setVision({
-          livenessActive: u.livenessActive,
-          livenessInstruction: u.instruction,
-          livenessProgress: u.progress,
+      if (incomingMode === 'any') {
+        this.store.setVision({ livenessActive: true, livenessInstruction: 'Detecting face presence to receive…', livenessProgress: 0.5 });
+        const pres = await this.faceVerifier.verifyFacePresence(this.videoEl, 4500, (u) => {
+          this.store.setVision({ livenessActive: u.livenessActive, livenessInstruction: u.instruction, livenessProgress: u.progress });
         });
-      });
-      this.store.setVision({ faceConfidence: score });
-      const res = await this.transfer.verifyAndAccept(embedding);
-      this.store.setVision({
-        verified: Boolean(res?.matched),
-        faceStatus: res?.matched ? `Verified (${res.matchScore}% match)` : 'Identity mismatch — blocked',
-      });
+        this.store.setVision({ faceConfidence: pres.score, verified: true, faceStatus: 'Face present — receiving! (Any Face mode)' });
+        await this.transfer.verifyAndAccept(null, true);
+      } else {
+        this.store.setVision({ livenessActive: true, livenessInstruction: 'Starting recipient verification…', livenessProgress: 0 });
+        const { embedding, score } = await this.faceVerifier.verifyLiveAndExtract(this.videoEl, (u) => {
+          this.store.setVision({ livenessActive: u.livenessActive, livenessInstruction: u.instruction, livenessProgress: u.progress });
+        });
+        this.store.setVision({ faceConfidence: score });
+        const res = await this.transfer.verifyAndAccept(embedding, false);
+        this.store.setVision({
+          verified: Boolean(res?.matched),
+          faceStatus: res?.matched ? `Verified (${res.matchScore}% match)` : 'Identity mismatch — blocked',
+        });
+      }
     } catch (e) {
-      this.notify.notify('Verification failed', e.message, 'error');
+      this.notify.notify('Receive check failed', e.message, 'error');
       this.store.setVision({ faceStatus: e.message, verified: false });
     } finally {
       this.verifying = false;

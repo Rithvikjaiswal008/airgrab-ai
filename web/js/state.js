@@ -19,15 +19,16 @@ export const DEFAULT_SETTINGS = {
   workspace: 'local-default', // Logical room for automatic discovery (no Peer ID copy-paste!)
   autoConnectTrusted: true,
   gestureSensitivity: 1.0,
-  gestureHoldMs: 750,
-  gestureCooldownMs: 2000,
-  faceThreshold: 0.48,
-  requireLiveness: true,
+  gestureHoldMs: 600,
+  gestureCooldownMs: 1800,
+  faceMode: 'any', // 'any' (any visible face + hand gestures) | 'strict' (1:1 same-person match)
+  faceThreshold: 0.58,
+  requireLiveness: false,
   sessionExpirySec: 60,
   mirrorPreview: true,
   cameraDeviceId: '',
   preferredResolution: 'auto', // 'auto' | '720p' | '480p' | '360p'
-  biometricConsent: false,
+  biometricConsent: true, // Presence mode processes locally without sending any embedding
   desktopNotifications: true,
   chunkSizeKB: 64,
   downloadDirName: 'Browser Downloads',

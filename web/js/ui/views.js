@@ -379,6 +379,13 @@ export function renderVisionInfoView(store) {
     <div class="grid-2">
       <div class="card">
         <h2 class="card-title mb-2">${getIcon('hand', 18)} Live Vision Telemetry</h2>
+        <div class="switch-row">
+          <div><b>Verification Mode</b><div class="text-soft" style="font-size:11.5px">Any Face = fast &amp; easy (any visible face + hand gestures). Strict = 1:1 same-person match.</div></div>
+          <select class="select" data-action-select="face-mode" style="width:auto;min-width:190px;padding:6px 10px;font-size:12.5px">
+            <option value="any" ${store.settings.faceMode !== 'strict' ? 'selected' : ''}>Any Face (Fast &amp; Easy)</option>
+            <option value="strict" ${store.settings.faceMode === 'strict' ? 'selected' : ''}>Strict Same-Person Match</option>
+          </select>
+        </div>
         <div class="switch-row"><span>AI Model Status</span><b>${escapeHTML(v.modelStatus)}</b></div>
         <div class="switch-row"><span>Detected Gesture</span><b style="color:var(--accent-mint)">${escapeHTML(v.displayGesture)} (${v.gestureConfidence}%)</b></div>
         <div class="switch-row"><span>Detected Hand</span><b>${escapeHTML(v.handedness)}</b></div>
@@ -517,9 +524,17 @@ export function renderSettingsView(store) {
           <div class="range-row"><input type="range" id="set-hold" min="350" max="1800" step="50" value="${s.gestureHoldMs}"></div>
         </div>
         <div class="field">
-          <label>Face Matching Threshold (Euclidean): <span id="lbl-thresh">${s.faceThreshold.toFixed(2)}</span></label>
-          <div class="range-row"><input type="range" id="set-threshold" min="0.32" max="0.62" step="0.02" value="${s.faceThreshold}"></div>
-          <small>Lower = stricter (fewer false accepts). Default 0.48.</small>
+          <label for="set-face-mode">Face Verification Mode</label>
+          <select class="select" id="set-face-mode">
+            <option value="any" ${s.faceMode !== 'strict' ? 'selected' : ''}>Any Face + Hand Gestures (Fast &amp; Easy — Default)</option>
+            <option value="strict" ${s.faceMode === 'strict' ? 'selected' : ''}>Strict Same-Person Identity Match (1:1 embedding)</option>
+          </select>
+          <small>Any Face checks that a face is visible on camera and never blocks with cross-webcam mismatches.</small>
+        </div>
+        <div class="field">
+          <label>Face Matching Threshold (Strict Mode): <span id="lbl-thresh">${s.faceThreshold.toFixed(2)}</span></label>
+          <div class="range-row"><input type="range" id="set-threshold" min="0.40" max="0.72" step="0.02" value="${s.faceThreshold}"></div>
+          <small>Higher = more tolerant across different laptop webcams. Default 0.58.</small>
         </div>
         <div class="field">
           <label>Session Expiration (seconds): <span id="lbl-expiry">${s.sessionExpirySec}s</span></label>

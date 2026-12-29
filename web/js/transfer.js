@@ -423,9 +423,10 @@ export class TransferEngine {
         this._sendJSON({ t: 'reject', id: m.id, reason: 'Receiving device is busy with another transfer' });
         return;
       }
-      if (!this.store.settings.biometricConsent) {
+      const isStrict = this.store.settings.faceMode === 'strict';
+      if (isStrict && !this.store.settings.biometricConsent) {
         this._sendJSON({ t: 'reject', id: m.id, reason: 'Biometric consent not enabled on receiving device' });
-        this.notify.notify('Transfer blocked', 'Enable biometric verification consent to receive air-grabbed files.', 'warning');
+        this.notify.notify('Transfer blocked', 'Enable biometric consent to verify identity in Strict Mode.', 'warning');
         return;
       }
       // Replay & schema validation
@@ -434,7 +435,8 @@ export class TransferEngine {
         this.notify.notify('Security Alert', 'Duplicate/replayed transfer session blocked.', 'error');
         return;
       }
-      if (!Array.isArray(m.manifest) || !m.manifest.length || !Number.isInteger(m.totalBytes) || m.totalBytes < 1 || !m.encryptedBio) {
+      const offerMode = m.mode === 'any' ? 'any' : 'strict';
+      if (!Array.isArray(m.manifest) || !m.manifest.length || !Number.isInteger(m.totalBytes) || m.totalBytes < 1 || (offerMode === 'strict' && !m.encryptedBio)) {
         this._sendJSON({ t: 'reject', id: m.id, reason: 'Malformed transfer offer' });
         return;
       }
@@ -460,11 +462,15 @@ export class TransferEngine {
 
       this.incoming = {
         id: m.id,
+        mode: offerMode,
         manifest: safeManifest,
         totalBytes: m.totalBytes,
         expiresAt,
-        encryptedBio: m.encryptedBio,
+        encryptedBio: m.encryptedBio || null,
       };
+      const releaseHint = offerMode === 'any'
+        ? `Incoming ${safeManifest.length} file(s) from ${this.remotePeer?.name} — show any face + Open Palm to receive!`
+        : `Incoming ${safeManifest.length} file(s) from ${this.remotePeer?.name} — hold Open Palm to verify your face & receive.`;
       this.store.setTransfer({
         phase: 'waiting-release',
         direction: 'receive',
@@ -476,12 +482,12 @@ export class TransferEngine {
         transferredBytes: 0,
         progress: 0,
         expiresAt,
-        message: `Incoming ${safeManifest.length} file(s) from ${this.remotePeer?.name} — hold Open Palm to verify & receive.`,
+        message: releaseHint,
         error: null,
       });
       this.notify.notify(
         'Waiting for release gesture',
-        `${safeManifest[0].name}${safeManifest.length > 1 ? ` + ${safeManifest.length - 1} more` : ''} is ready. Show Open Palm to verify your face.`,
+        `${safeManifest[0].name}${safeManifest.length > 1 ? ` + ${safeManifest.length - 1} more` : ''} — show Open Palm in front of camera to receive.`,
         'info',
         { native: true }
       );
@@ -582,15 +588,16 @@ export class TransferEngine {
   // ==================== SENDER FLOW (AFTER FIST + FACE + LIVENESS) ====================
 
   /**
-   * Called once sender has closed fist AND passed face + liveness verification.
-   * NEVER sends file contents yet — only encrypted temporary embedding + metadata!
+   * Called once sender has closed fist AND passed face check ('any' presence or 'strict' identity).
+   * NEVER sends file contents yet — only offer metadata (+ encrypted embedding in 'strict' mode)!
    */
-  async grabAndOffer(embedding, files = this.store.selectedFiles) {
+  async grabAndOffer(embedding = null, files = this.store.selectedFiles, mode = 'any') {
     if (!this.isTrustedConnection) {
       throw new Error('Connect and trust a nearby device first.');
     }
-    if (!this.store.settings.biometricConsent) {
-      throw new Error('Explicit biometric consent is required first.');
+    const isStrict = mode === 'strict';
+    if (isStrict && !this.store.settings.biometricConsent) {
+      throw new Error('Explicit biometric consent is required in Strict Mode.');
     }
     if (!files || !files.length) {
       throw new Error('Select one or more files before grabbing.');
@@ -621,7 +628,7 @@ export class TransferEngine {
       totalBytes,
       transferredBytes: 0,
       progress: 0,
-      message: 'Computing SHA-256 fingerprint & encrypting session…',
+      message: 'Computing SHA-256 fingerprint & preparing grab session…',
     });
 
     const manifest = [];
@@ -642,17 +649,19 @@ export class TransferEngine {
       });
     }
 
-    // Encrypt temporary embedding under ECDH P-256 + AES-256-GCM
-    const encryptedBio = await this.security.encryptSensitive({
-      desc: Array.from(embedding),
-      sid: sessionId,
-      ts: Date.now(),
-    });
-    // Immediately wipe sender's raw embedding from memory
-    wipeBiometricTemplate(embedding);
+    let encryptedBio = null;
+    if (isStrict && embedding) {
+      encryptedBio = await this.security.encryptSensitive({
+        desc: Array.from(embedding),
+        sid: sessionId,
+        ts: Date.now(),
+      });
+      wipeBiometricTemplate(embedding);
+    }
 
     this.outgoing = {
       id: sessionId,
+      mode: isStrict ? 'strict' : 'any',
       files: files.map(f => f.file),
       manifest,
       totalBytes,
@@ -665,6 +674,7 @@ export class TransferEngine {
 
     this._sendJSON({
       t: 'offer',
+      mode: isStrict ? 'strict' : 'any',
       id: sessionId,
       nonce: randomHex(16),
       manifest,
@@ -732,10 +742,11 @@ export class TransferEngine {
   // ==================== RECEIVER FLOW (AFTER OPEN PALM + FACE + LIVENESS) ====================
 
   /**
-   * Decrypts sender's ephemeral embedding, performs 1-to-1 comparison, immediately wipes BOTH
-   * embeddings, and authorizes transfer ONLY if all security checks pass.
+   * Authorizes an incoming offer:
+   *   - In 'any' mode: accepts immediately after local face-presence + Open Palm gesture (no embedding comparison).
+   *   - In 'strict' mode: decrypts sender's ephemeral embedding, performs 1:1 comparison, wipes BOTH, and accepts only on match.
    */
-  async verifyAndAccept(freshEmbedding) {
+  async verifyAndAccept(freshEmbedding = null, presenceOnly = false) {
     const o = this.incoming;
     if (!o) throw new Error('No pending incoming transfer to verify.');
     if (Date.now() > o.expiresAt) {
@@ -743,6 +754,32 @@ export class TransferEngine {
       this._sendJSON({ t: 'reject', id: o.id, reason: 'Transfer session expired' });
       this._resetTransferState('expired', 'Transfer request expired.');
       throw new Error('Transfer request expired.');
+    }
+
+    if (o.mode === 'any' || presenceOnly) {
+      wipeBiometricTemplate(freshEmbedding);
+      this.receiving = {
+        id: o.id,
+        mode: 'any',
+        manifest: o.manifest,
+        totalBytes: o.totalBytes,
+        receivedBytes: 0,
+        startedAt: Date.now(),
+        activeFile: null,
+        usedNames: new Set(this.store.receivedFiles.map(f => f.name)),
+      };
+      this.incoming = null;
+      this._speedSamples = [];
+      this._sendJSON({ t: 'accept', id: o.id, matchScore: null, mode: 'any' });
+      this.store.setTransfer({
+        phase: 'transferring',
+        direction: 'receive',
+        matchScore: null,
+        matchDistance: null,
+        message: 'Face & Open Palm detected (Any Face mode). Receiving files…',
+      });
+      this.notify.notify('Release accepted', 'Hand gesture & face presence detected. Starting encrypted transfer.', 'success', { native: true });
+      return { matched: true, mode: 'any', matchScore: null };
     }
 
     let senderDesc = null;
@@ -753,7 +790,7 @@ export class TransferEngine {
       }
       senderDesc = new Float32Array(payload.desc);
       const cmp = compareEmbeddings(freshEmbedding, senderDesc);
-      const threshold = Number(this.store.settings.faceThreshold || 0.48);
+      const threshold = Number(this.store.settings.faceThreshold || 0.58);
 
       if (cmp.distance > threshold) {
         this._sendJSON({ t: 'reject', id: o.id, reason: 'Identity mismatch — unauthorized recipient.' });

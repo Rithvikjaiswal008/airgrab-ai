@@ -436,7 +436,8 @@ class AirGrabApp {
       autoConnectTrusted: Boolean($('set-auto-trust')?.checked),
       gestureSensitivity: Number($('set-sensitivity')?.value || 1.0),
       gestureHoldMs: Number($('set-hold')?.value || 750),
-      faceThreshold: Number($('set-threshold')?.value || 0.48),
+      faceMode: $('set-face-mode')?.value === 'strict' ? 'strict' : 'any',
+      faceThreshold: Number($('set-threshold')?.value || 0.58),
       sessionExpirySec: Number($('set-expiry')?.value || 60),
       preferredResolution: $('set-resolution')?.value || 'auto',
       biometricConsent: Boolean($('set-consent')?.checked),
@@ -498,6 +499,25 @@ class AirGrabApp {
     };
     $('btn-manual-grab').onclick = () => this.vision.manualGrabVerify();
     $('btn-manual-release').onclick = () => this.vision.manualReleaseVerify();
+
+    document.addEventListener('change', async (e) => {
+      if (e.target.matches('[data-action-select="face-mode"]')) {
+        const mode = e.target.value === 'strict' ? 'strict' : 'any';
+        this.store.updateSettings({ faceMode: mode });
+        this.notify.notify(
+          'Verification mode updated',
+          mode === 'any'
+            ? 'Any Face mode active — any visible face can grab & receive with hand gestures.'
+            : 'Strict Same-Person Match active — loading recognition model…',
+          'info'
+        );
+        if (mode === 'strict' && this.vision.active) {
+          this.vision.faceVerifier.ensureRecognitionModel().catch(err => {
+            this.notify.notify('Recognition model error', err.message, 'error');
+          });
+        }
+      }
+    });
 
     // Delegated click handler for all dynamic view actions
     document.addEventListener('click', async (e) => {
