@@ -246,10 +246,16 @@ async function runSuite() {
   });
 
   // ---- 6. MQTT-over-WS Codec ----
-  await test('MQTT 3.1.1 CONNECT/SUBSCRIBE/PUBLISH codec round-trip', () => {
+  await test('MQTT 3.1.1 CONNECT/LWT/SUBSCRIBE/PUBLISH codec round-trip', () => {
     if (!mqttLite) return;
-    const conn = mqttLite.buildConnectPacket('ag-test-123', 25);
-    assert(conn[0] === 0x10 && conn.length > 10, 'Invalid CONNECT packet');
+    const conn = mqttLite.buildConnectPacket('ag-test-123', 12, {
+      topic: 'airgrab/v2/room/presence',
+      message: { type: 'bye', id: 'ag-test-123' },
+    });
+    assert(conn[0] === 0x10 && conn.length > 30, 'Invalid CONNECT+LWT packet');
+    // Verify Will Flag (0x04) + Clean Session (0x02) = 0x06 inside CONNECT flags byte
+    // Header: 0x10, remLen (1 byte), 0x00, 0x04, 'M','Q','T','T', 0x04, flags
+    assert(conn[9] === 0x06, `Expected CONNECT flags 0x06, got 0x${conn[9].toString(16)}`);
     const sub = mqttLite.buildSubscribePacket(42, 'airgrab/v2/room/presence', 0);
     assert(sub[0] === 0x82 && sub[2] === 0 && sub[3] === 42, 'Invalid SUBSCRIBE packet');
     const pub = mqttLite.buildPublishPacket('airgrab/v2/room/presence', '{"ok":true}');

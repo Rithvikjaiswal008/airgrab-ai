@@ -20,10 +20,10 @@
 import { MqttLiteClient } from './mqtt-lite.js';
 import { sha256StringSync } from './sha256.js';
 
-const HEARTBEAT_MS = 6000;
-const STALE_TIMEOUT_MS = 22000;
-const RECONNECT_MIN_MS = 1500;
-const RECONNECT_MAX_MS = 15000;
+const HEARTBEAT_MS = 4000;
+const STALE_TIMEOUT_MS = 11000; // Quickly removes powered-off / sleeping laptops
+const RECONNECT_MIN_MS = 1200;
+const RECONNECT_MAX_MS = 12000;
 
 const PUBLIC_MQTT_BROKERS = [
   'wss://broker.emqx.io:8084/mqtt',
@@ -70,6 +70,19 @@ export class DiscoveryManager {
     this.destroyed = false;
     this.lastWsError = null;
     this._unloadBound = () => this.sendBye();
+    this._visibilityBound = () => {
+      if (document.visibilityState === 'visible') {
+        this._pruneStale();
+        if (!this.mqttConnected && !this.wsConnected) this._connectMqtt();
+        this.announce();
+      }
+    };
+    this._onlineBound = () => {
+      this._pruneStale();
+      if (!this.wsConnected) this._connectWebSocket();
+      if (!this.mqttConnected) this._connectMqtt();
+      this.announce();
+    };
   }
 
   getWorkspace() {
@@ -116,6 +129,9 @@ export class DiscoveryManager {
 
     if (typeof window !== 'undefined') {
       window.addEventListener('beforeunload', this._unloadBound);
+      window.addEventListener('pagehide', this._unloadBound);
+      window.addEventListener('online', this._onlineBound);
+      document.addEventListener('visibilitychange', this._visibilityBound);
     }
 
     this.heartbeatTimer = setInterval(() => {
@@ -124,7 +140,7 @@ export class DiscoveryManager {
 
     this.pruneTimer = setInterval(() => {
       this._pruneStale();
-    }, 4000);
+    }, 2500);
   }
 
   stop() {
@@ -132,6 +148,9 @@ export class DiscoveryManager {
     this.sendBye();
     if (typeof window !== 'undefined') {
       window.removeEventListener('beforeunload', this._unloadBound);
+      window.removeEventListener('pagehide', this._unloadBound);
+      window.removeEventListener('online', this._onlineBound);
+      document.removeEventListener('visibilitychange', this._visibilityBound);
     }
     clearInterval(this.heartbeatTimer);
     clearInterval(this.pruneTimer);
@@ -280,6 +299,12 @@ export class DiscoveryManager {
     const topicBase = this.mqttTopicBase;
     const client = new MqttLiteClient(brokerUrl, {
       clientId: `ag-${this.store.device.id.replace(/[^a-zA-Z0-9]/g, '').slice(0, 12)}-${Math.random().toString(36).slice(2, 7)}`,
+      keepAliveSec: 12,
+      // Last Will: broker auto-broadcasts "bye" if laptop powers off or closes lid abruptly!
+      will: {
+        topic: `${topicBase}/presence`,
+        message: { type: 'bye', id: this.store.device.id },
+      },
       onConnect: () => {
         if (this.destroyed || this.mqtt !== client) return;
         this.mqttConnected = true;
@@ -471,6 +496,13 @@ export class DiscoveryManager {
       online: true,
       lastSeen: Date.now(),
     });
+  }
+
+  markPeerUnavailable(id) {
+    if (!id || !this.devices.has(id)) return;
+    this.devices.delete(id);
+    this.onPeerOffline(id);
+    this._notifyDevices();
   }
 
   _removeDevice(id, via) {

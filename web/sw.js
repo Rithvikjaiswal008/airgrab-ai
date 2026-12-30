@@ -9,7 +9,7 @@
  *   - NEVER caches WebSocket signaling responses, biometric data, or user file transfers.
  */
 
-const SHELL_CACHE = 'airgrab-shell-v6';
+const SHELL_CACHE = 'airgrab-shell-v8';
 const MODEL_CACHE = 'airgrab-models-v2';
 
 const APP_SHELL = [

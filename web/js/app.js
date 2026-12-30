@@ -393,9 +393,14 @@ class AirGrabApp {
       ? 'Sending…'
       : (t.phase === 'completed' ? 'Transfer Completed' : (t.phase === 'failed' ? 'Transfer Failed' : (this._palmHoveringTarget ? 'Open palm to release' : 'Ready')));
 
+    const busyPhase = ['grabbed', 'transferring', 'verifying'].includes(t.phase);
+    const directBtn = $('btn-action-direct');
+    directBtn.disabled = !files.length || !trusted || busyPhase;
+    directBtn.textContent = t.phase === 'transferring' ? 'Sending…' : 'Send Now';
+
     const grabBtn = $('btn-action-grab');
-    grabBtn.disabled = !files.length || !trusted || ['grabbed', 'transferring', 'verifying'].includes(t.phase);
-    grabBtn.textContent = t.phase === 'transferring' ? 'Sending…' : 'Grab & Send';
+    grabBtn.disabled = !files.length || !trusted || busyPhase;
+    grabBtn.textContent = 'Grab with Hand';
     $('btn-action-cancel').style.display = ['grabbed', 'waiting-release', 'transferring', 'paused'].includes(t.phase) ? 'inline-flex' : 'none';
 
     // Progress bar
@@ -447,6 +452,18 @@ class AirGrabApp {
         <div class="field">
           <label for="d-sig-url">Custom Signaling Server URL (optional)</label>
           <input class="input" id="d-sig-url" placeholder="Auto (Live Relay / local server)" value="${escapeHTML(s.signalingUrl)}">
+        </div>
+        <div class="field">
+          <label for="d-turn-url">Custom TURN Relay URL (optional)</label>
+          <input class="input" id="d-turn-url" placeholder="Auto (OpenRelay TURN/TLS fallback)" value="${escapeHTML(s.turnUrl || '')}">
+          <small>Built-in public TURN bypasses strict firewalls automatically. Enter your own for dedicated bandwidth.</small>
+        </div>
+        <div class="field">
+          <label for="d-turn-user">TURN Username / Credential (optional)</label>
+          <div class="btn-group">
+            <input class="input" id="d-turn-user" placeholder="Username" value="${escapeHTML(s.turnUser || '')}">
+            <input class="input" id="d-turn-cred" type="password" placeholder="Credential" value="${escapeHTML(s.turnCredential || '')}">
+          </div>
         </div>
         <div class="field">
           <label>Gesture Hold Time: ${s.gestureHoldMs}ms</label>
@@ -604,6 +621,18 @@ class AirGrabApp {
     dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove('dragover'); this._handleDrop(e.dataTransfer); };
     dz.onclick = (e) => { if (!e.target.closest('button')) $('input-files').click(); };
 
+    $('btn-action-direct').onclick = async () => {
+      if (!this.transfer.isTrustedConnection) {
+        return this.notify.notify('Connect a device first', 'Click Connect on a nearby device and trust it first.', 'warning');
+      }
+      if (!this.store.selectedFiles.length) return;
+      try {
+        await this.transfer.grabAndOffer(null, this.store.selectedFiles, 'direct');
+      } catch (e) {
+        this.notify.notify('Send failed', e.message, 'error');
+      }
+    };
+
     $('btn-action-grab').onclick = async () => {
       if (!this.vision.active && !this.store.vision.loading) {
         await this.vision.start();
@@ -643,6 +672,9 @@ class AirGrabApp {
           faceMode: $('d-face-mode')?.value === 'strict' ? 'strict' : 'any',
           deviceName: $('d-device-name')?.value?.trim() || this.store.device.name,
           signalingUrl: $('d-sig-url')?.value?.trim() || '',
+          turnUrl: $('d-turn-url')?.value?.trim() || '',
+          turnUser: $('d-turn-user')?.value?.trim() || '',
+          turnCredential: $('d-turn-cred')?.value || '',
           gestureHoldMs: Number($('d-hold')?.value || 600),
         };
         this.store.updateSettings(patch);

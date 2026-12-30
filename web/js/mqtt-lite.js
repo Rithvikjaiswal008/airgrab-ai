@@ -50,13 +50,23 @@ export function buildPacket(headerByte, payloadParts) {
   return out;
 }
 
-export function buildConnectPacket(clientId, keepAliveSec = 30) {
+export function buildConnectPacket(clientId, keepAliveSec = 15, will = null) {
   const proto = encodeMqttString('MQTT');
   const level = new Uint8Array([4]); // MQTT 3.1.1
-  const flags = new Uint8Array([0x02]); // Clean Session
+  let flagsByte = 0x02; // Clean Session
+  const payloadParts = [encodeMqttString(clientId)];
+
+  // Optional Last Will & Testament (LWT) so the broker auto-broadcasts "bye"
+  // the instant a laptop powers off, closes its lid, or loses connection!
+  if (will && will.topic && will.message) {
+    flagsByte |= 0x04; // Will Flag (QoS 0, Retain 0)
+    payloadParts.push(encodeMqttString(will.topic));
+    payloadParts.push(encodeMqttString(typeof will.message === 'string' ? will.message : JSON.stringify(will.message)));
+  }
+
+  const flags = new Uint8Array([flagsByte]);
   const ka = new Uint8Array([(keepAliveSec >> 8) & 0xff, keepAliveSec & 0xff]);
-  const cid = encodeMqttString(clientId);
-  return buildPacket(0x10, [proto, level, flags, ka, cid]);
+  return buildPacket(0x10, [proto, level, flags, ka, ...payloadParts]);
 }
 
 export function buildSubscribePacket(packetId, topic, qos = 0) {
@@ -116,7 +126,8 @@ export class MqttLiteClient {
   constructor(url, options = {}) {
     this.url = url;
     this.clientId = options.clientId || ('airgrab-' + Math.random().toString(36).slice(2, 10));
-    this.keepAliveSec = options.keepAliveSec || 25;
+    this.keepAliveSec = options.keepAliveSec || 12;
+    this.will = options.will || null; // { topic, message }
     this.onConnect = options.onConnect || (() => {});
     this.onMessage = options.onMessage || (() => {});
     this.onClose = options.onClose || (() => {});
@@ -151,7 +162,7 @@ export class MqttLiteClient {
         this.ws = ws;
 
         ws.onopen = () => {
-          ws.send(buildConnectPacket(this.clientId, this.keepAliveSec));
+          ws.send(buildConnectPacket(this.clientId, this.keepAliveSec, this.will));
         };
 
         ws.onmessage = (event) => {

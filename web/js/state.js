@@ -16,6 +16,9 @@ export const DEFAULT_SETTINGS = {
   theme: 'dark',
   deviceName: '',
   signalingUrl: '', // Empty = auto-detect same-origin /ws when available
+  turnUrl: '', // Optional dedicated TURN server URL (empty = use OpenRelay public fallback)
+  turnUser: '',
+  turnCredential: '',
   workspace: 'local-default', // Logical room for automatic discovery (no Peer ID copy-paste!)
   autoConnectTrusted: true,
   gestureSensitivity: 1.0,

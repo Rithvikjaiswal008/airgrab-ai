@@ -19,10 +19,28 @@ import { SessionSecurity, wipeBiometricTemplate } from './security.js';
 import { compareEmbeddings } from './vision/liveness.js';
 import { sanitizeFilename, sanitizeRelativePath, resolveDuplicateName, generateUUID, randomHex } from './utils.js';
 
-const ICE_SERVERS = [
+const DEFAULT_ICE_SERVERS = [
   { urls: 'stun:stun.l.google.com:19302' },
   { urls: 'stun:stun1.l.google.com:19302' },
   { urls: 'stun:stun.cloudflare.com:3478' },
+  { urls: 'stun:openrelay.metered.ca:80' },
+  // Public community TURN/TURNS fallback (Metered Open Relay) for strict NATs/firewalls.
+  // Only used when direct LAN/STUN P2P fails; traffic remains end-to-end DTLS encrypted.
+  {
+    urls: 'turn:openrelay.metered.ca:80',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turn:openrelay.metered.ca:443',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
+  {
+    urls: 'turns:openrelay.metered.ca:443?transport=tcp',
+    username: 'openrelayproject',
+    credential: 'openrelayproject',
+  },
 ];
 
 const HIGH_WATERMARK = 1024 * 1024; // 1 MiB data channel buffer cap
@@ -47,6 +65,7 @@ export class TransferEngine {
     this._handshakePromise = null;
     this._helloSent = false;
     this._remoteTrusted = false;
+    this._iceRestartCount = 0;
 
     // Transfer state machines
     this.outgoing = null; // { id, files, manifest, totalBytes, expiresAt, sending, paused, cancelled, lastPayload, startedAt, sentBytes, faceVerified }
@@ -125,6 +144,19 @@ export class TransferEngine {
 
     try {
       if (payload.kind === 'rtc-offer') {
+        // Handle seamless in-place ICE restart without tearing down active DataChannel/trust
+        if (payload.iceRestart && this.pc && this.remotePeer?.id === from && this.pc.signalingState !== 'closed') {
+          await this.pc.setRemoteDescription(new RTCSessionDescription(payload.sdp));
+          await this._flushPendingIce();
+          const answer = await this.pc.createAnswer();
+          await this.pc.setLocalDescription(answer);
+          this.discovery.sendSignal(from, {
+            kind: 'rtc-answer',
+            sdp: answer,
+            device: this.discovery.getSelfInfo(this.security.fingerprint),
+          });
+          return;
+        }
         // Tie-breaker if both peers initiated simultaneously
         if (this.remotePeer && this.remotePeer.id === from && this.store.connectionState === 'connecting' && this.isInitiator) {
           if (this.store.device.id < from) return; // Yield to higher ID
@@ -183,12 +215,49 @@ export class TransferEngine {
     }
   }
 
+  _getIceServers() {
+    const servers = DEFAULT_ICE_SERVERS.slice();
+    const customUrl = (this.store.settings.turnUrl || '').trim();
+    if (customUrl) {
+      const entry = { urls: customUrl };
+      if (this.store.settings.turnUser) entry.username = this.store.settings.turnUser;
+      if (this.store.settings.turnCredential) entry.credential = this.store.settings.turnCredential;
+      servers.push(entry);
+    }
+    return servers;
+  }
+
+  async _attemptIceRestart(reason) {
+    if (!this.pc || !this.remotePeer || !this.isInitiator || this._iceRestartCount >= 2) {
+      return false;
+    }
+    this._iceRestartCount++;
+    this.notify.notify('Reconnecting…', `${reason} — trying relay path (attempt ${this._iceRestartCount}/2).`, 'info', { duration: 2500 });
+    try {
+      const offer = await this.pc.createOffer({ iceRestart: true });
+      await this.pc.setLocalDescription(offer);
+      this.discovery.sendSignal(this.remotePeer.id, {
+        kind: 'rtc-offer',
+        iceRestart: true,
+        sdp: offer,
+        device: this.discovery.getSelfInfo(this.security.fingerprint),
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async _createPeerConnection(device) {
     this._closeRTC();
     // Prepare ephemeral ECDH P-256 keypair BEFORE any DataChannel message can arrive
     this._handshakePromise = this.security.prepareHandshake();
     this._helloSent = false;
-    this.pc = new RTCPeerConnection({ iceServers: ICE_SERVERS });
+    this._iceRestartCount = 0;
+    this.pc = new RTCPeerConnection({
+      iceServers: this._getIceServers(),
+      iceCandidatePoolSize: 4,
+    });
 
     this.pc.onicecandidate = (e) => {
       if (e.candidate && this.remotePeer?.id === device.id) {
@@ -210,19 +279,30 @@ export class TransferEngine {
       if (st === 'connected') {
         clearTimeout(this.disconnectGraceTimer);
         this.disconnectGraceTimer = null;
+        this._iceRestartCount = 0;
       } else if (st === 'disconnected') {
-        // Brief Wi-Fi blips recover — wait 5s before tearing down the session
+        // Brief Wi-Fi blips recover — wait 3.5s, then attempt silent ICE restart before closing
         clearTimeout(this.disconnectGraceTimer);
-        this.disconnectGraceTimer = setTimeout(() => {
-          if (this.pc && this.pc.connectionState === 'disconnected' && this.store.connectionState !== 'idle') {
-            this.notify.notify('Device disconnected', `${this.remotePeer?.name || 'Peer'} lost connection.`, 'warning');
+        this.disconnectGraceTimer = setTimeout(async () => {
+          if (!this.pc || this.pc.connectionState !== 'disconnected' || this.store.connectionState === 'idle') return;
+          const restarted = await this._attemptIceRestart('Network interrupted');
+          if (!restarted) {
+            this.notify.notify('Device disconnected', `${this.remotePeer?.name || 'Peer'} went offline.`, 'warning');
             this.disconnect(false);
           }
-        }, 5000);
-      } else if (st === 'failed' || st === 'closed') {
+        }, 3500);
+      } else if (st === 'failed') {
+        clearTimeout(this.disconnectGraceTimer);
+        if (this.store.connectionState === 'idle') return;
+        this._attemptIceRestart('Direct link blocked').then((restarted) => {
+          if (!restarted) {
+            this.notify.notify('Connection dropped', `Could not keep connection to ${this.remotePeer?.name || 'peer'}. Click Connect to retry.`, 'warning');
+            this.disconnect(false);
+          }
+        });
+      } else if (st === 'closed') {
         clearTimeout(this.disconnectGraceTimer);
         if (this.store.connectionState !== 'idle') {
-          this.notify.notify('Connection lost', `${this.remotePeer?.name || 'Peer'} could not stay connected (check NAT/firewall).`, 'warning');
           this.disconnect(false);
         }
       }
@@ -233,10 +313,15 @@ export class TransferEngine {
     clearTimeout(this.connectTimer);
     this.connectTimer = setTimeout(() => {
       if (this.remotePeer?.id === peerId && this.store.connectionState === 'connecting') {
-        this.notify.notify('Connection timed out', 'Could not establish a direct peer-to-peer link. Check Wi-Fi/firewall or try again.', 'warning');
+        const name = this.remotePeer?.name || 'Device';
         this.disconnect(false);
+        // Remove unresponsive ghost device if no answer arrived at all
+        if (!this.pc && typeof this.discovery.markPeerUnavailable === 'function') {
+          this.discovery.markPeerUnavailable(peerId);
+        }
+        this.notify.notify('Device unreachable', `${name} did not respond (it may be asleep or off). Refreshed nearby list.`, 'warning');
       }
-    }, 20000);
+    }, 10000);
   }
 
   _attachDataChannel(dc) {
@@ -435,7 +520,7 @@ export class TransferEngine {
         this.notify.notify('Security Alert', 'Duplicate/replayed transfer session blocked.', 'error');
         return;
       }
-      const offerMode = m.mode === 'any' ? 'any' : 'strict';
+      const offerMode = m.mode === 'direct' ? 'direct' : (m.mode === 'any' ? 'any' : 'strict');
       if (!Array.isArray(m.manifest) || !m.manifest.length || !Number.isInteger(m.totalBytes) || m.totalBytes < 1 || (offerMode === 'strict' && !m.encryptedBio)) {
         this._sendJSON({ t: 'reject', id: m.id, reason: 'Malformed transfer offer' });
         return;
@@ -468,9 +553,11 @@ export class TransferEngine {
         expiresAt,
         encryptedBio: m.encryptedBio || null,
       };
-      const releaseHint = offerMode === 'any'
-        ? `Incoming ${safeManifest.length} file(s) from ${this.remotePeer?.name} — show any face + Open Palm to receive!`
-        : `Incoming ${safeManifest.length} file(s) from ${this.remotePeer?.name} — hold Open Palm to verify your face & receive.`;
+      const releaseHint = offerMode === 'direct'
+        ? `Incoming ${safeManifest.length} file(s) from ${this.remotePeer?.name} — click Accept to save.`
+        : (offerMode === 'any'
+          ? `Incoming ${safeManifest.length} file(s) from ${this.remotePeer?.name} — click Accept or show Open Palm.`
+          : `Incoming ${safeManifest.length} file(s) from ${this.remotePeer?.name} — hold Open Palm to verify your face & receive.`);
       this.store.setTransfer({
         phase: 'waiting-release',
         direction: 'receive',
@@ -659,9 +746,10 @@ export class TransferEngine {
       wipeBiometricTemplate(embedding);
     }
 
+    const sendMode = isStrict ? 'strict' : (mode === 'direct' ? 'direct' : 'any');
     this.outgoing = {
       id: sessionId,
-      mode: isStrict ? 'strict' : 'any',
+      mode: sendMode,
       files: files.map(f => f.file),
       manifest,
       totalBytes,
@@ -674,7 +762,7 @@ export class TransferEngine {
 
     this._sendJSON({
       t: 'offer',
-      mode: isStrict ? 'strict' : 'any',
+      mode: sendMode,
       id: sessionId,
       nonce: randomHex(16),
       manifest,
@@ -756,11 +844,11 @@ export class TransferEngine {
       throw new Error('Transfer request expired.');
     }
 
-    if (o.mode === 'any' || presenceOnly) {
+    if (o.mode === 'any' || o.mode === 'direct' || presenceOnly) {
       wipeBiometricTemplate(freshEmbedding);
       this.receiving = {
         id: o.id,
-        mode: 'any',
+        mode: o.mode || 'any',
         manifest: o.manifest,
         totalBytes: o.totalBytes,
         receivedBytes: 0,
@@ -770,16 +858,18 @@ export class TransferEngine {
       };
       this.incoming = null;
       this._speedSamples = [];
-      this._sendJSON({ t: 'accept', id: o.id, matchScore: null, mode: 'any' });
+      this._sendJSON({ t: 'accept', id: o.id, matchScore: null, mode: o.mode || 'any' });
       this.store.setTransfer({
         phase: 'transferring',
         direction: 'receive',
         matchScore: null,
         matchDistance: null,
-        message: 'Face & Open Palm detected (Any Face mode). Receiving files…',
+        message: o.mode === 'direct'
+          ? 'Transfer accepted (Direct Encrypted). Receiving files…'
+          : 'Face & Open Palm detected (Any Face mode). Receiving files…',
       });
-      this.notify.notify('Release accepted', 'Hand gesture & face presence detected. Starting encrypted transfer.', 'success', { native: true });
-      return { matched: true, mode: 'any', matchScore: null };
+      this.notify.notify('Transfer started', 'Receiving encrypted SHA-256 verified files.', 'success', { native: true });
+      return { matched: true, mode: o.mode || 'any', matchScore: null };
     }
 
     let senderDesc = null;
