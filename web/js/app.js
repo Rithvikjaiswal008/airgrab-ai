@@ -1,21 +1,33 @@
 'use strict';
 
 /**
- * AirGrab AI — Clean Single-Page Controller
- * Connects the minimal light-mode Apple AirDrop-inspired interface to the real:
- *   - DiscoveryManager (LAN WebSocket + EMQX/HiveMQ MQTT relay + BroadcastChannel + Tauri UDP)
- *   - TransferEngine (WebRTC DTLS + ECDH P-256 + AES-256-GCM + Streaming SHA-256 + Folders)
- *   - VisionManager (MediaPipe Hands 21-landmark tracking + face-api.js presence/1:1 verification)
- *   - DiagnosticsRunner (19 real runtime checks inside the Settings & Diagnostics drawer)
+ * AirGrab AI — Main Application Bootstrapper & Event Controller
+ * Wires Store, Notifications, Discovery, TransferEngine, VisionManager, Diagnostics,
+ * PWA Install/Update lifecycle, and all 10 dashboard views.
  */
 
-import { AppStore } from './state.js';
+import { AppStore, DEFAULT_SETTINGS } from './state.js';
 import { NotificationCenter } from './notifications.js';
 import { DiscoveryManager } from './discovery.js';
 import { TransferEngine } from './transfer.js';
 import { VisionManager } from './vision/vision-manager.js';
-import { DiagnosticsRunner, DIAGNOSTIC_TESTS } from './diagnostics.js';
-import { escapeHTML, formatBytes, formatSpeed, formatETA, generateUUID, sanitizeRelativePath } from './utils.js';
+import { DiagnosticsRunner } from './diagnostics.js';
+import { getIcon } from './ui/icons.js';
+import {
+  NAV_ITEMS,
+  renderDashboard,
+  renderSendView,
+  renderReceiveView,
+  renderDevicesView,
+  renderVisionInfoView,
+  renderHistoryView,
+  renderDiagnosticsView,
+  renderSettingsView,
+  renderHelpView,
+  renderAboutView,
+  renderSelectedFiles,
+} from './ui/views.js';
+import { escapeHTML, formatBytes, generateUUID, sanitizeRelativePath } from './utils.js';
 
 const $ = (id) => document.getElementById(id);
 
@@ -26,7 +38,7 @@ class AirGrabApp {
     this.discovery = new DiscoveryManager(this.store, {
       onSignal: (msg) => this.transfer.handleSignal(msg),
       onDevicesChanged: (list) => this._handleDevicesChanged(list),
-      onStatusChange: () => this._renderAll(),
+      onStatusChange: () => this._updateTopbarPills(),
       onPeerOffline: (id) => {
         if (this.transfer.remotePeer?.id === id) {
           this.notify.notify('Device disconnected', 'The connected device went offline.', 'warning');
@@ -37,194 +49,225 @@ class AirGrabApp {
     this.transfer = new TransferEngine(this.store, this.discovery, this.notify);
     this.vision = new VisionManager(this.store, this.transfer, this.notify);
     this.diagnostics = new DiagnosticsRunner(this.store, this.discovery, this.transfer, this.vision);
-
-    this._drawerOpen = false;
-    this._grabVisualActive = false;
-    this._palmHoveringTarget = false;
+    this._lastRenderView = null;
+    this._pointerThrottle = 0;
   }
 
   async init() {
     this.notify.mount($('toast-container'));
-    this._bindEvents();
+    this._applyTheme(this.store.settings.theme);
+    this._buildSidebar();
+    this._bindGlobalEvents();
     this._registerPWA();
 
+    // Attach persistent camera elements once
     this.vision.attachElements($('vision-video'), $('vision-canvas'));
-    this.vision.onPalmUpdate = (palmPos, gesture) => this._handlePalmUpdate(palmPos, gesture);
-    this.vision.onGestureGrab = () => this._handleGestureGrab();
-    this.vision.onGestureRelease = () => this._handleGestureRelease();
+    this.vision.onPointerGesture = (pointer, gesture) => this._handlePointerSelect(pointer, gesture);
 
-    $('room-input').value = this.store.settings.workspace || 'local-default';
-    $('self-device-label').textContent = `${this.store.device.name} · ${this.store.device.deviceType || 'Laptop'} · ${this.store.device.os}`;
+    // Self device metadata
+    $('self-device-name').textContent = this.store.device.name;
+    $('self-device-os').textContent = `${this.store.device.os} · ${this.store.device.runtime}`;
 
-    this.store.subscribe((topic) => {
-      if (topic === 'vision') {
-        this._renderCameraStatus();
-        return;
-      }
-      this._renderAll();
-    });
+    // Store reactivity
+    this.store.subscribe((topic) => this._onStateChange(topic));
 
+    // Start crypto identity + automatic nearby discovery
     await this.transfer.init();
     this.discovery.start();
-    this._renderAll();
-    setInterval(() => this._renderIncoming(), 1000);
+
+    this._updateTopbarPills();
+    this.switchView('dashboard');
+
+    // Update countdown timer display for grabbed/waiting-release sessions
+    setInterval(() => this._updateTransferBanner(), 500);
   }
 
-  // ==================== PALM TRACKING & FLOATING FILE ====================
+  _applyTheme(theme) {
+    document.documentElement.setAttribute('data-theme', theme === 'light' ? 'light' : 'dark');
+    const meta = document.querySelector('meta[name="theme-color"]');
+    if (meta) meta.setAttribute('content', theme === 'light' ? '#eef3fa' : '#060b14');
+  }
 
-  _handlePalmUpdate(palmPos, gesture) {
-    const floatStage = $('floating-file');
-    const floatCam = $('camera-float-file');
-    const targetCard = $('recipient-target-card');
-    const hasFile = this.store.selectedFiles.length > 0;
-    const isConnected = this.store.connectionState === 'trusted' && this.transfer.remotePeer;
+  _buildSidebar() {
+    const nav = $('sidebar-nav');
+    nav.innerHTML = NAV_ITEMS.map(group => `
+      <div class="nav-label">${escapeHTML(group.group)}</div>
+      ${group.items.map(item => `
+        <button class="nav-item" data-nav="${item.id}">
+          ${getIcon(item.icon, 17)}
+          <span>${escapeHTML(item.label)}</span>
+          ${item.id === 'devices' ? '<span class="nav-badge" id="badge-devices" style="display:none">0</span>' : ''}
+          ${item.id === 'receive' ? '<span class="nav-badge" id="badge-received" style="display:none">0</span>' : ''}
+        </button>
+      `).join('')}
+    `).join('');
+  }
 
-    if (!palmPos || !hasFile || !this.vision.active) {
-      floatStage.style.display = 'none';
-      floatCam.style.display = 'none';
-      this._palmHoveringTarget = false;
-      if (targetCard) targetCard.classList.remove('hovered');
-      return;
-    }
+  switchView(viewId) {
+    const valid = NAV_ITEMS.flatMap(g => g.items.map(i => i.id));
+    if (!valid.includes(viewId)) viewId = 'dashboard';
+    this.store.view = viewId;
 
-    // Activate grabbing visual when user performs Fist OR holds Pinch while file is selected
-    if ((gesture === 'Fist' || gesture === 'Pinch') && !this._grabVisualActive && !this.transfer.outgoing) {
-      this._grabVisualActive = true;
-      this.store.vision.grabbedVisual = true;
-      $('meta-grab-status').textContent = 'File grabbed — move palm to recipient';
-    }
+    // Update sidebar active highlight
+    document.querySelectorAll('.nav-item').forEach(el => {
+      el.classList.toggle('active', el.dataset.nav === viewId);
+    });
+    const meta = NAV_ITEMS.flatMap(g => g.items).find(i => i.id === viewId);
+    $('topbar-title').textContent = meta?.label || 'AirGrab AI';
 
-    // Update floating file visual inside the camera preview
-    const fileLabel = this.store.selectedFiles.length > 1
-      ? `${this.store.selectedFiles.length} items`
-      : this.store.selectedFiles[0].name;
-    if (this._grabVisualActive) {
-      floatCam.style.display = 'block';
-      floatCam.style.left = `${(palmPos.x * 100).toFixed(1)}%`;
-      floatCam.style.top = `${(palmPos.y * 100).toFixed(1)}%`;
-      $('camera-float-name').textContent = fileLabel;
+    // Show/hide view panels
+    document.querySelectorAll('.view-panel').forEach(el => {
+      el.classList.toggle('active', el.id === `view-${viewId}`);
+    });
 
-      // Also mirror palm position across the bottom Gesture Transfer Stage
-      floatStage.style.display = 'flex';
-      floatStage.style.left = `${(12 + palmPos.x * 76).toFixed(1)}%`;
-      floatStage.style.top = `${(24 + palmPos.y * 54).toFixed(1)}%`;
-      $('floating-file-name').textContent = fileLabel;
-
-      // Recipient target sits on the right side (palm x >= 0.56)
-      const hovering = Boolean(isConnected && palmPos.x >= 0.56);
-      this._palmHoveringTarget = hovering;
-      $('floating-file-sub').textContent = hovering
-        ? `Open palm to send to ${this.transfer.remotePeer.name}`
-        : (isConnected ? `Move palm right toward ${this.transfer.remotePeer.name}` : 'Connect a device first');
-      if (targetCard) targetCard.classList.toggle('hovered', hovering);
-      $('meta-release-status').textContent = hovering ? 'Open palm now to send!' : 'Move palm over target';
+    // Show persistent live camera panel on AI Vision (full) & Dashboard (compact when active)
+    const dock = $('vision-persistent-slot');
+    if (viewId === 'vision') {
+      dock.style.display = 'block';
+      dock.classList.remove('compact');
+    } else if (viewId === 'dashboard' && this.vision.active) {
+      dock.style.display = 'block';
+      dock.classList.add('compact');
     } else {
-      floatCam.style.display = 'none';
-      floatStage.style.display = 'none';
+      dock.style.display = 'none';
     }
+
+    // Close mobile sidebar
+    $('sidebar').classList.remove('open');
+    $('sidebar-backdrop').classList.remove('open');
+
+    this._renderView(viewId);
   }
 
-  async _handleGestureGrab() {
-    if (!this.store.selectedFiles.length) return;
-    this._grabVisualActive = true;
-    this.store.vision.grabbedVisual = true;
-    this._renderTransferArea();
-    if (!this.transfer.isTrustedConnection) {
-      this.notify.notify('Connect a device first', 'Click Connect on a nearby device and trust it before releasing.', 'warning');
+  _renderView(viewId) {
+    const el = $(`view-${viewId}`);
+    if (!el) return;
+    switch (viewId) {
+      case 'dashboard': el.innerHTML = renderDashboard(this.store); break;
+      case 'send':
+        el.innerHTML = renderSendView(this.store);
+        this._bindDropzone();
+        break;
+      case 'receive': el.innerHTML = renderReceiveView(this.store); break;
+      case 'devices': el.innerHTML = renderDevicesView(this.store); break;
+      case 'vision': el.innerHTML = renderVisionInfoView(this.store); break;
+      case 'history': el.innerHTML = renderHistoryView(this.store); break;
+      case 'diagnostics': el.innerHTML = renderDiagnosticsView(this.store); break;
+      case 'settings': el.innerHTML = renderSettingsView(this.store); this._bindSettingsLiveLabels(); break;
+      case 'help': el.innerHTML = renderHelpView(); break;
+      case 'about': el.innerHTML = renderAboutView(this.store); break;
+    }
+    this._lastRenderView = viewId;
+  }
+
+  _onStateChange(topic) {
+    this._updateTopbarPills();
+    this._updateVisionHUD();
+    this._updateSASBanner();
+    this._updateTransferBanner();
+    this._updateBadges();
+
+    if (topic === 'settings') {
+      $('self-device-name').textContent = this.store.device.name;
+      this.vision.handTracker.configure();
+    }
+
+    const v = this.store.view;
+    if (topic === 'vision') {
+      // Avoid thrashing full DOM on every animation frame — update HUD + Vision telemetry only
+      if (v === 'vision') this._renderView('vision');
+      else if (v === 'dashboard') {
+        const dock = $('vision-persistent-slot');
+        if (this.vision.active) { dock.style.display = 'block'; dock.classList.add('compact'); }
+      }
       return;
     }
-    this.notify.notify('File attached to hand', `Move your palm right toward ${this.transfer.remotePeer.name} and open your palm to send.`, 'info');
-  }
 
-  async _handleGestureRelease() {
-    if (!this._grabVisualActive) return;
-    if (!this.transfer.isTrustedConnection) {
-      this.notify.notify('Transfer blocked', 'Connect and trust the recipient device first.', 'warning');
+    if (topic === 'files' && v === 'send') {
+      const box = $('selected-files-list');
+      if (box) box.innerHTML = renderSelectedFiles(this.store);
       return;
     }
-    if (!this._palmHoveringTarget) {
-      this.notify.notify('Aim at recipient device', `Move your palm toward ${this.transfer.remotePeer.name} on the right before opening your palm.`, 'warning');
-      return;
-    }
-    this._grabVisualActive = false;
-    this.store.vision.grabbedVisual = false;
-    await this.vision.manualGrabVerify();
-  }
 
-  _resetGrabVisual() {
-    this._grabVisualActive = false;
-    this._palmHoveringTarget = false;
-    this.store.vision.grabbedVisual = false;
-    $('floating-file').style.display = 'none';
-    $('camera-float-file').style.display = 'none';
-  }
-
-  // ==================== RENDERING ====================
-
-  _renderAll() {
-    this._renderHeaderStatus();
-    this._renderConnectionBanner();
-    this._renderDevices();
-    this._renderCameraStatus();
-    this._renderIncoming();
-    this._renderTransferArea();
-    if (this._drawerOpen) this._renderDrawer();
-  }
-
-  _renderHeaderStatus() {
-    const pill = $('header-status-pill');
-    const dot = $('header-status-dot');
-    const txt = $('header-status-text');
-    const st = this.store.connectionState;
-    const peer = this.transfer.remotePeer;
-
-    if (st === 'trusted' && peer) {
-      pill.className = 'status-pill connected';
-      dot.className = 'status-dot online';
-      txt.textContent = `Connected to ${peer.name}`;
-    } else if (st === 'connecting' || st === 'awaiting-approval') {
-      pill.className = 'status-pill';
-      dot.className = 'status-dot connecting';
-      txt.textContent = st === 'awaiting-approval' ? 'Confirm pairing code' : 'Connecting…';
-    } else if (this.store.discoveryStatus.connected) {
-      pill.className = 'status-pill';
-      dot.className = 'status-dot online';
-      const n = this.store.nearbyDevices.length;
-      txt.textContent = n ? `${n} nearby device${n > 1 ? 's' : ''}` : 'Ready · Scanning';
-    } else {
-      pill.className = 'status-pill';
-      dot.className = 'status-dot warn';
-      txt.textContent = 'Offline';
+    if (['devices', 'connection', 'discovery', 'transfer', 'history', 'trusted', 'received', 'diagnostics', 'files'].includes(topic)) {
+      if (v !== 'settings') this._renderView(v);
     }
   }
 
-  _renderConnectionBanner() {
-    const slot = $('connection-banner-slot');
-    const peer = this.transfer.remotePeer;
-    const st = this.store.connectionState;
+  _updateBadges() {
+    const devBadge = $('badge-devices');
+    if (devBadge) {
+      devBadge.textContent = String(this.store.nearbyDevices.length);
+      devBadge.style.display = this.store.nearbyDevices.length > 0 ? 'inline-block' : 'none';
+    }
+    const recBadge = $('badge-received');
+    if (recBadge) {
+      recBadge.textContent = String(this.store.receivedFiles.length);
+      recBadge.style.display = this.store.receivedFiles.length > 0 ? 'inline-block' : 'none';
+    }
+  }
 
-    if (st === 'awaiting-approval' && peer) {
+  _updateTopbarPills() {
+    const netPill = $('pill-network');
+    netPill.className = `pill ${this.store.networkOnline ? 'pill-mint' : 'pill-danger'}`;
+    netPill.innerHTML = `<span class="dot ${this.store.networkOnline ? 'online' : 'danger'}"></span> ${this.store.networkOnline ? 'Online' : 'Offline'}`;
+
+    const ds = this.store.discoveryStatus;
+    const discPill = $('pill-discovery');
+    discPill.className = `pill ${ds.connected ? 'pill-blue' : 'pill-warn'}`;
+    discPill.innerHTML = `<span class="dot ${ds.connected ? 'online' : 'warn'}"></span> ${this.store.nearbyDevices.length} Nearby`;
+
+    const camPill = $('pill-camera');
+    camPill.className = `pill ${this.vision.active ? 'pill-mint' : ''}`;
+    camPill.innerHTML = `<span class="dot ${this.vision.active ? 'online pulse' : ''}"></span> ${this.vision.active ? `AI Live · ${this.store.vision.fps} FPS` : 'Camera Off'}`;
+  }
+
+  _updateVisionHUD() {
+    const v = this.store.vision;
+    $('vision-empty').style.display = v.active ? 'none' : 'flex';
+    $('btn-cam-start').disabled = v.active || v.loading;
+    $('btn-cam-stop').disabled = !v.active && !v.loading;
+    $('btn-manual-grab').disabled = !v.active || !this.store.selectedFiles.length || this.store.connectionState !== 'trusted';
+    $('btn-manual-release').disabled = !v.active || !this.transfer.incoming;
+
+    $('vision-fps-pill').textContent = v.active ? `${v.fps} FPS` : '0 FPS';
+    $('vision-res-pill').textContent = v.resolution || '—';
+    $('hud-gesture').textContent = v.active ? `${v.displayGesture} (${v.gestureConfidence}%)` : 'No hand';
+    $('hud-face').textContent = v.active ? v.faceStatus : 'Face idle';
+    $('hud-hand-conf').textContent = v.active ? `Hand: ${v.handedness} · Stability ${Math.round((v.holdProgress || 0) * 100)}%` : 'Confidence: —';
+    $('hud-light').style.display = v.active && v.lowLight ? 'inline-flex' : 'none';
+
+    const live = $('liveness-banner');
+    live.style.display = v.livenessActive ? 'block' : 'none';
+    if (v.livenessActive) {
+      $('liveness-text').textContent = v.livenessInstruction || 'Look at camera…';
+      $('liveness-bar').style.width = `${Math.round((v.livenessProgress || 0) * 100)}%`;
+    }
+
+    // Populate camera selector dropdown when cameras are enumerated
+    const sel = $('camera-select');
+    if (sel && this.vision.cameras.length > 0 && sel.options.length !== this.vision.cameras.length + 1) {
+      const current = this.store.settings.cameraDeviceId;
+      sel.innerHTML = `<option value="">Default camera</option>` + this.vision.cameras.map((c, idx) =>
+        `<option value="${escapeHTML(c.deviceId)}" ${c.deviceId === current ? 'selected' : ''}>${escapeHTML(c.label || `Camera ${idx + 1}`)}</option>`
+      ).join('');
+    }
+  }
+
+  _updateSASBanner() {
+    const slot = $('sas-banner-slot');
+    if (this.store.connectionState === 'awaiting-approval' && this.transfer.remotePeer) {
       slot.innerHTML = `
-        <div class="conn-banner approval">
+        <div class="sas-box">
           <div>
-            <strong>Confirm connection with ${escapeHTML(peer.name)}</strong>
-            <div style="font-size:12.5px">Verify this 6-digit code matches on both screens before trusting.</div>
+            <div style="font-size:12px;text-transform:uppercase;letter-spacing:.08em;color:var(--accent-blue);font-weight:700">One-Time Device Verification</div>
+            <div style="font-size:15px;font-weight:650;margin-top:2px">Confirm code matches on <b>${escapeHTML(this.transfer.remotePeer.name)}</b></div>
           </div>
-          <div class="btn-group">
-            <span class="sas-code">${escapeHTML(this.store.connectionSAS || '------')}</span>
-            <button class="btn btn-primary btn-sm" data-action="trust-peer">Trust Device</button>
-            <button class="btn btn-quiet btn-sm" data-action="disconnect-peer">Cancel</button>
+          <div class="sas-code">${escapeHTML(this.store.connectionSAS || '------')}</div>
+          <div class="row">
+            <button class="btn btn-mint btn-sm" data-action="trust-peer">Trust This Device</button>
+            <button class="btn btn-danger btn-sm" data-action="disconnect-peer">Reject</button>
           </div>
-        </div>
-      `;
-    } else if (st === 'trusted' && peer) {
-      slot.innerHTML = `
-        <div class="conn-banner">
-          <div>
-            <strong>Connected to ${escapeHTML(peer.name)}</strong>
-            <span style="font-size:12.5px;margin-left:8px">${escapeHTML(peer.deviceType || 'Laptop')} · ${escapeHTML(peer.os)} · Encrypted WebRTC</span>
-          </div>
-          <button class="btn btn-quiet btn-sm" data-action="disconnect-peer">Disconnect</button>
         </div>
       `;
     } else {
@@ -232,312 +275,94 @@ class AirGrabApp {
     }
   }
 
-  _renderDevices() {
-    const ds = this.store.discoveryStatus;
-    $('discovery-meta').textContent = ds.label || 'Automatic nearby discovery';
-    const listEl = $('devices-list');
-    const devices = this.store.nearbyDevices;
-
-    if (!devices.length) {
-      listEl.innerHTML = `
-        <div class="empty-devices">
-          <strong>No nearby devices found</strong>
-          <span>Open AirGrab AI on another laptop or phone using the same room (${escapeHTML(this.store.settings.workspace)}). Only real discovered devices appear here.</span>
-        </div>
-      `;
-      return;
-    }
-
-    listEl.innerHTML = devices.map(dev => {
-      const isTarget = this.store.connectedPeerId === dev.id;
-      let stateLabel = 'Available';
-      let stateCls = 'available';
-      if (isTarget && this.store.connectionState === 'trusted') { stateLabel = 'Connected'; stateCls = 'connected'; }
-      else if (isTarget && (this.store.connectionState === 'connecting' || this.store.connectionState === 'awaiting-approval')) { stateLabel = 'Connecting'; stateCls = 'connecting'; }
-      else if (!dev.online) { stateLabel = 'Unavailable'; stateCls = 'unavailable'; }
-
-      const actionBtn = stateCls === 'connected'
-        ? `<button class="btn btn-quiet btn-sm" data-action="disconnect-peer">Disconnect</button>`
-        : (stateCls === 'connecting'
-          ? `<button class="btn btn-quiet btn-sm" disabled>Connecting…</button>`
-          : `<button class="btn btn-primary btn-sm" data-action="connect-peer" data-peer-id="${escapeHTML(dev.id)}">Connect</button>`);
-
-      return `
-        <div class="device-row ${stateCls === 'connected' ? 'connected' : ''}">
-          <div style="min-width:0">
-            <div class="device-row-name">${escapeHTML(dev.name)} <span class="state-tag ${stateCls}">${stateLabel}</span></div>
-            <div class="device-row-meta">${escapeHTML(dev.deviceType || 'Laptop')} · ${escapeHTML(dev.os)} · ${escapeHTML(dev.runtime || dev.browser)}</div>
-          </div>
-          ${actionBtn}
-        </div>
-      `;
-    }).join('');
-  }
-
-  _renderCameraStatus() {
-    const v = this.store.vision;
-    $('camera-empty').style.display = v.active ? 'none' : 'flex';
-    $('btn-cam-start').style.display = v.active ? 'none' : 'inline-flex';
-    $('btn-cam-start').disabled = v.loading;
-    $('btn-cam-start').textContent = v.loading ? 'Starting…' : 'Start Camera';
-    $('btn-cam-stop').style.display = v.active ? 'inline-flex' : 'none';
-    $('camera-meta').textContent = v.active
-      ? `${v.modelStatus} · ${v.fps} FPS · ${v.resolution}`
-      : 'Processed locally in your browser';
-
-    // Exact honest verification status labels
-    let verifyLabel = 'Camera Off';
-    if (v.loading) verifyLabel = 'Starting Camera…';
-    else if (v.livenessActive) verifyLabel = 'Verifying Identity';
-    else if (v.verified) verifyLabel = this.store.settings.faceMode === 'strict' ? 'Identity Verified' : 'Face Ready';
-    else if (v.error) verifyLabel = 'Verification Failed';
-    else if (v.active && v.faceCount > 0) verifyLabel = this.store.settings.faceMode === 'strict' ? 'Single Face Ready' : 'Face Detected';
-    else if (v.active && v.gesture !== 'No hand') verifyLabel = 'Detecting Hand';
-    else if (v.active) verifyLabel = 'Camera Ready';
-
-    $('cam-verify-status').textContent = verifyLabel;
-    $('cam-gesture-status').textContent = v.active
-      ? (v.gesture !== 'No hand' ? `${v.displayGesture} (${v.gestureConfidence}%)` : 'No hand')
-      : 'Inactive';
-    $('cam-mode-label').textContent = this.store.settings.faceMode === 'strict' ? 'Strict 1:1' : 'Any Face';
-
-    const live = $('liveness-banner');
-    live.style.display = v.livenessActive ? 'block' : 'none';
-    if (v.livenessActive) {
-      $('liveness-text').textContent = v.livenessInstruction || 'Verifying…';
-      $('liveness-bar').style.width = `${Math.round((v.livenessProgress || 0) * 100)}%`;
-    }
-  }
-
-  _renderIncoming() {
-    const slot = $('incoming-slot');
-    const inc = this.transfer.incoming;
-    if (!inc) { slot.innerHTML = ''; return; }
-    const remSec = Math.max(0, Math.ceil((inc.expiresAt - Date.now()) / 1000));
-    const names = inc.manifest.map(f => f.relativePath || f.name);
-    const label = names.length > 1 ? `${names.length} files (folder/batch)` : names[0];
-
-    slot.innerHTML = `
-      <div class="incoming-card">
-        <div>
-          <div class="incoming-title">Incoming transfer from ${escapeHTML(this.transfer.remotePeer?.name || 'Nearby Device')}</div>
-          <div class="incoming-sub">${escapeHTML(label)} · ${formatBytes(inc.totalBytes)} · expires in ${remSec}s</div>
-        </div>
-        <div class="btn-group">
-          <button class="btn btn-emerald btn-sm" data-action="accept-incoming">Accept</button>
-          <button class="btn btn-danger btn-sm" data-action="reject-incoming">Reject</button>
-        </div>
-      </div>
-    `;
-  }
-
-  _renderTransferArea() {
-    const files = this.store.selectedFiles;
+  _updateTransferBanner() {
+    const slot = $('transfer-banner-slot');
     const t = this.store.transfer;
-    const peer = this.transfer.remotePeer;
-    const trusted = this.store.connectionState === 'trusted' && peer;
-
-    // Selected file summary
-    const sum = $('selected-summary');
-    const clearBtn = $('btn-clear-files');
-    if (!files.length) {
-      sum.innerHTML = `<div class="drop-prompt">Drop a file or folder here</div><div class="drop-sub">Preserves folder structure when supported</div>`;
-      clearBtn.style.display = 'none';
-    } else {
-      const total = files.reduce((s, f) => s + f.size, 0);
-      const isFolder = files.some(f => (f.relativePath || '').includes('/'));
-      sum.innerHTML = `
-        <strong>${escapeHTML(files.length > 1 ? `${files.length} items${isFolder ? ' (folder)' : ''}` : files[0].name)}</strong>
-        <div class="drop-sub">${formatBytes(total)}${files.length > 1 ? ` · ${escapeHTML(files[0].relativePath || files[0].name)}…` : ''}</div>
-      `;
-      clearBtn.style.display = 'inline-flex';
-    }
-
-    // Recipient target card
-    const targetSlot = $('recipient-target-slot');
-    if (trusted) {
-      targetSlot.innerHTML = `
-        <div class="target-card ready ${this._palmHoveringTarget ? 'hovered' : ''}" id="recipient-target-card">
-          <div class="target-name">${escapeHTML(peer.name)}</div>
-          <div class="target-hint">${this._grabVisualActive ? 'Move palm here and open to send' : 'Connected · Ready to receive'}</div>
-        </div>
-      `;
-    } else {
-      targetSlot.innerHTML = `
-        <div class="target-card">
-          <div class="target-name">No connected recipient</div>
-          <div class="target-hint">Connect and trust a device from Nearby Devices first</div>
-        </div>
-      `;
-    }
-
-    // Step indicator
-    let activeStep = 1;
-    if (t.phase === 'completed') activeStep = 5;
-    else if (t.phase === 'transferring' || t.phase === 'verifying-integrity') activeStep = 4;
-    else if (this._grabVisualActive && this._palmHoveringTarget) activeStep = 4;
-    else if (this._grabVisualActive) activeStep = 3;
-    else if (files.length > 0 && trusted) activeStep = 2;
-    document.querySelectorAll('.step-pill').forEach(el => {
-      const s = Number(el.dataset.step);
-      el.classList.toggle('active', s === activeStep);
-      el.classList.toggle('done', s < activeStep || (t.phase === 'completed' && s === 5));
-    });
-
-    // Footer status labels
-    $('meta-grab-status').textContent = t.phase === 'grabbed'
-      ? 'Grabbed — waiting for receiver'
-      : (this._grabVisualActive ? 'Attached to hand' : (files.length ? 'Ready to grab' : 'No file selected'));
-    $('meta-recipient').textContent = trusted ? peer.name : 'None connected';
-    $('meta-release-status').textContent = t.phase === 'transferring'
-      ? 'Sending…'
-      : (t.phase === 'completed' ? 'Transfer Completed' : (t.phase === 'failed' ? 'Transfer Failed' : (this._palmHoveringTarget ? 'Open palm to release' : 'Ready')));
-
-    const busyPhase = ['grabbed', 'transferring', 'verifying'].includes(t.phase);
-    const directBtn = $('btn-action-direct');
-    directBtn.disabled = !files.length || !trusted || busyPhase;
-    directBtn.textContent = t.phase === 'transferring' ? 'Sending…' : 'Send Now';
-
-    const grabBtn = $('btn-action-grab');
-    grabBtn.disabled = !files.length || !trusted || busyPhase;
-    grabBtn.textContent = 'Grab with Hand';
-    $('btn-action-cancel').style.display = ['grabbed', 'waiting-release', 'transferring', 'paused'].includes(t.phase) ? 'inline-flex' : 'none';
-
-    // Progress bar
-    $('transfer-progress-bar').style.width = `${t.progress || 0}%`;
-    const speedTxt = t.speed > 0 ? ` · ${formatSpeed(t.speed)} · ETA ${formatETA(t.eta)}` : '';
-    $('transfer-message').textContent = (t.message || 'Ready.') + speedTxt;
-    $('transfer-pct').textContent = `${Math.round(t.progress || 0)}%`;
-
-    // Received files
-    const recSlot = $('received-slot');
-    if (!this.store.receivedFiles.length) {
-      recSlot.innerHTML = '';
-    } else {
-      recSlot.innerHTML = this.store.receivedFiles.map(rf => `
-        <div class="received-row">
-          <div style="min-width:0">
-            <div class="received-name">${escapeHTML(rf.relativePath || rf.name)}</div>
-            <div class="received-sub">${formatBytes(rf.size)} · Received from ${escapeHTML(rf.fromPeer)} · SHA-256 verified</div>
+    if (t.phase === 'grabbed' || t.phase === 'waiting-release') {
+      const remSec = t.expiresAt ? Math.max(0, Math.ceil((t.expiresAt - Date.now()) / 1000)) : 0;
+      slot.innerHTML = `
+        <div class="grab-banner">
+          <div style="font-size:28px">${t.phase === 'grabbed' ? '✊' : '🖐️'}</div>
+          <div style="flex:1;min-width:0">
+            <div style="font-weight:700;font-size:14.5px">${t.phase === 'grabbed' ? 'File Grabbed — Carrying Session Active' : 'Incoming AirGrab File Ready'}</div>
+            <div style="font-size:12.5px;color:var(--text-muted)">${escapeHTML(t.message)} · Expires in <b>${remSec}s</b></div>
           </div>
-          ${rf.savedToDisk
-            ? '<span class="state-tag connected">Saved</span>'
-            : `<a class="btn btn-emerald btn-sm" href="${escapeHTML(rf.url)}" download="${escapeHTML(rf.name)}">Save File</a>`}
+          ${t.phase === 'waiting-release' ? '<button class="btn btn-primary btn-sm" data-action="accept-incoming">Accept</button><button class="btn btn-mint btn-sm" data-action="manual-release">Verify &amp; Receive</button>' : ''}
+          <button class="btn btn-danger btn-sm" data-action="${t.phase === 'waiting-release' ? 'reject-incoming' : 'cancel-transfer'}">${t.phase === 'waiting-release' ? 'Reject' : 'Cancel'}</button>
         </div>
-      `).join('');
+      `;
+    } else {
+      slot.innerHTML = '';
     }
   }
 
-  _renderDrawer() {
-    const s = this.store.settings;
-    const hasFsa = typeof window.showDirectoryPicker === 'function';
-    const body = $('drawer-body');
-    const results = this.store.diagnosticsResults;
-
-    body.innerHTML = `
-      <div class="drawer-section">
-        <h3>Identity &amp; Verification</h3>
-        <div class="field">
-          <label for="d-face-mode">Verification Mode</label>
-          <select class="select" id="d-face-mode">
-            <option value="any" ${s.faceMode !== 'strict' ? 'selected' : ''}>Any Face + Hand Gestures (Fast &amp; Easy)</option>
-            <option value="strict" ${s.faceMode === 'strict' ? 'selected' : ''}>Strict Same-Person Match (1:1 embedding)</option>
-          </select>
-          <small>Any Face checks that a face is visible without blocking on cross-camera mismatches. Strict Mode compares 128-d embeddings.</small>
-        </div>
-        <div class="field">
-          <label for="d-device-name">Device Name</label>
-          <input class="input" id="d-device-name" value="${escapeHTML(s.deviceName)}">
-        </div>
-        <div class="field">
-          <label for="d-sig-url">Custom Signaling Server URL (optional)</label>
-          <input class="input" id="d-sig-url" placeholder="Auto (Live Relay / local server)" value="${escapeHTML(s.signalingUrl)}">
-        </div>
-        <div class="field">
-          <label for="d-turn-url">Custom TURN Relay URL (optional)</label>
-          <input class="input" id="d-turn-url" placeholder="Auto (OpenRelay TURN/TLS fallback)" value="${escapeHTML(s.turnUrl || '')}">
-          <small>Built-in public TURN bypasses strict firewalls automatically. Enter your own for dedicated bandwidth.</small>
-        </div>
-        <div class="field">
-          <label for="d-turn-user">TURN Username / Credential (optional)</label>
-          <div class="btn-group">
-            <input class="input" id="d-turn-user" placeholder="Username" value="${escapeHTML(s.turnUser || '')}">
-            <input class="input" id="d-turn-cred" type="password" placeholder="Credential" value="${escapeHTML(s.turnCredential || '')}">
-          </div>
-        </div>
-        <div class="field">
-          <label>Gesture Hold Time: ${s.gestureHoldMs}ms</label>
-          <input type="range" id="d-hold" min="350" max="1500" step="50" value="${s.gestureHoldMs}" style="width:100%;accent-color:var(--blue)">
-        </div>
-        <div class="btn-group">
-          <button class="btn btn-primary btn-sm" data-action="save-drawer-settings">Save Settings</button>
-          ${hasFsa ? `<button class="btn btn-quiet btn-sm" data-action="choose-download-dir">Save Folder: ${escapeHTML(s.downloadDirName)}</button>` : ''}
-        </div>
-      </div>
-
-      <div class="drawer-section">
-        <h3>Recent Transfer History (${this.store.history.length})</h3>
-        ${this.store.history.length
-          ? this.store.history.slice(0, 6).map(h => `
-            <div class="diag-item">
-              <div><strong>${h.direction === 'send' ? 'Sent' : 'Received'}</strong> ${escapeHTML(h.fileNames[0] || `${h.fileCount} item(s)`)}<div style="color:var(--ink-soft);font-size:11.5px">${escapeHTML(h.peerName)} · ${formatBytes(h.totalBytes)}</div></div>
-              <span class="diag-badge ${h.status === 'completed' ? 'PASS' : 'WARNING'}">${escapeHTML(h.status.toUpperCase())}</span>
-            </div>
-          `).join('')
-          : '<div style="font-size:12.5px;color:var(--ink-soft)">No transfers yet.</div>'}
-      </div>
-
-      <div class="drawer-section">
-        <div class="panel-head" style="margin-bottom:8px">
-          <h3 style="margin:0">System Diagnostics</h3>
-          <button class="btn btn-quiet btn-sm" data-action="run-diagnostics">Run All Tests</button>
-        </div>
-        ${DIAGNOSTIC_TESTS.map(t => {
-          const r = results[t.id];
-          const st = r?.status || 'NOT TESTED';
-          const cls = st === 'NOT TESTED' ? 'NOT' : st;
-          return `
-            <div class="diag-item">
-              <div><strong>${escapeHTML(t.name)}</strong><div style="color:var(--ink-muted);font-size:11.5px">${escapeHTML(r?.detail || 'Not executed yet.')}</div></div>
-              <span class="diag-badge ${cls}">${escapeHTML(st)}</span>
-            </div>
-          `;
-        }).join('')}
-      </div>
-    `;
+  _handleDevicesChanged(list) {
+    // Auto-connect to a single trusted device if idle and setting enabled
+    if (
+      this.store.settings.autoConnectTrusted &&
+      this.store.connectionState === 'idle' &&
+      list.length > 0
+    ) {
+      const trustedOnline = list.find(d => this.store.isTrusted(d.id, d.fingerprint));
+      if (trustedOnline) {
+        this.transfer.connectToDevice(trustedOnline);
+      }
+    }
   }
 
-  // ==================== FILE & FOLDER PICKERS ====================
+  _handlePointerSelect(pointer, gesture) {
+    if (!this.store.selectedFiles.length) return;
+    const now = Date.now();
+    if (now - this._pointerThrottle < 450) return;
+    this._pointerThrottle = now;
+    // Map normalized vertical pointer coordinate to focused file index
+    const idx = Math.max(0, Math.min(this.store.selectedFiles.length - 1, Math.floor(pointer.y * this.store.selectedFiles.length)));
+    if (idx !== this.store.focusedFileIndex) {
+      this.store.focusedFileIndex = idx;
+      if (this.store.view === 'send') {
+        const box = $('selected-files-list');
+        if (box) box.innerHTML = renderSelectedFiles(this.store);
+      }
+      if (gesture === 'Pinch') {
+        this.notify.notify('Item selected', this.store.selectedFiles[idx].name, 'info', { duration: 1800 });
+      }
+    }
+  }
+
+  // ==================== FILE SELECTION & FOLDERS ====================
 
   _addFiles(fileList) {
     if (!fileList || !fileList.length) return;
     if (this.transfer.outgoing || this.transfer.incoming || this.transfer.receiving) {
-      return this.notify.notify('Transfer active', 'Finish or cancel the current transfer first.', 'warning');
+      return this.notify.notify('Transfer in progress', 'Finish or cancel the active transfer before changing files.', 'warning');
     }
     let added = 0;
     for (const file of fileList) {
       if (!file || file.size === 0) continue;
-      this.store.selectedFiles.push({
+      const rel = sanitizeRelativePath(file.webkitRelativePath || file.name);
+      const entry = {
         id: generateUUID(),
         file,
         name: file.name,
-        relativePath: sanitizeRelativePath(file.webkitRelativePath || file.name),
+        relativePath: rel,
         size: file.size,
         type: file.type || '',
-      });
+        previewUrl: file.type?.startsWith('image/') && file.size < 15 * 1024 * 1024 ? URL.createObjectURL(file) : null,
+      };
+      this.store.selectedFiles.push(entry);
       added++;
     }
     if (added > 0) {
-      this._resetGrabVisual();
       this.store.emit('files');
-      this.notify.notify('Ready to grab', `Selected ${added} item(s). Start camera and close your fist (or click Grab & Send).`, 'success', { duration: 3000 });
+      const total = this.store.selectedFiles.reduce((s, f) => s + f.size, 0);
+      this.notify.notify('Files ready', `Added ${added} item(s) (${formatBytes(total)} total). Close your fist to grab.`, 'success', { duration: 3000 });
     }
   }
 
-  async _handleDrop(dataTransfer) {
-    if (dataTransfer.items?.length) {
+  async _handleDropItems(dataTransfer) {
+    if (dataTransfer.items && dataTransfer.items.length) {
       const files = [];
-      const walk = async (entry, prefix = '') => {
+      const walkEntry = async (entry, prefix = '') => {
         if (entry.isFile) {
           const f = await new Promise((res, rej) => entry.file(res, rej));
           if (prefix) Object.defineProperty(f, 'webkitRelativePath', { value: `${prefix}/${f.name}` });
@@ -547,118 +372,228 @@ class AirGrabApp {
           let batch;
           do {
             batch = await new Promise((res, rej) => reader.readEntries(res, rej));
-            for (const c of batch) await walk(c, prefix ? `${prefix}/${entry.name}` : entry.name);
-          } while (batch?.length);
+            for (const child of batch) await walkEntry(child, prefix ? `${prefix}/${entry.name}` : entry.name);
+          } while (batch && batch.length > 0);
         }
       };
-      let used = false;
+
+      let usedEntries = false;
       for (const item of dataTransfer.items) {
         const entry = item.webkitGetAsEntry?.();
-        if (entry) { used = true; try { await walk(entry); } catch {} }
+        if (entry) {
+          usedEntries = true;
+          try { await walkEntry(entry); } catch {}
+        }
       }
-      if (used && files.length) return this._addFiles(files);
+      if (usedEntries && files.length) {
+        this._addFiles(files);
+        return;
+      }
     }
     this._addFiles(dataTransfer.files);
   }
 
-  _handleDevicesChanged(list) {
-    if (this.store.settings.autoConnectTrusted && this.store.connectionState === 'idle' && list.length > 0) {
-      const trusted = list.find(d => this.store.isTrusted(d.id, d.fingerprint));
-      if (trusted) this.transfer.connectToDevice(trusted);
-    }
+  _bindDropzone() {
+    const dz = $('dropzone');
+    if (!dz) return;
+    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('dragover'); };
+    dz.ondragleave = () => dz.classList.remove('dragover');
+    dz.ondrop = (e) => {
+      e.preventDefault();
+      dz.classList.remove('dragover');
+      this._handleDropItems(e.dataTransfer);
+    };
+    dz.onclick = (e) => {
+      if (e.target.closest('button')) return;
+      $('input-files').click();
+    };
+    dz.onkeydown = (e) => {
+      if (e.key === 'Enter' || e.key === ' ') {
+        e.preventDefault();
+        $('input-files').click();
+      }
+    };
   }
 
-  // ==================== EVENTS ====================
-
-  _bindEvents() {
-    $('btn-open-drawer').onclick = () => {
-      this._drawerOpen = true;
-      $('drawer').classList.add('open');
-      $('drawer-backdrop').classList.add('open');
-      this._renderDrawer();
+  _bindSettingsLiveLabels() {
+    const bind = (id, lblId, fmt) => {
+      const inp = $(id); const lbl = $(lblId);
+      if (inp && lbl) inp.oninput = () => { lbl.textContent = fmt(inp.value); };
     };
-    const closeDrawer = () => {
-      this._drawerOpen = false;
-      $('drawer').classList.remove('open');
-      $('drawer-backdrop').classList.remove('open');
-    };
-    $('btn-close-drawer').onclick = closeDrawer;
-    $('drawer-backdrop').onclick = closeDrawer;
+    bind('set-sensitivity', 'lbl-sens', v => Number(v).toFixed(2));
+    bind('set-hold', 'lbl-hold', v => `${v}ms`);
+    bind('set-threshold', 'lbl-thresh', v => Number(v).toFixed(2));
+    bind('set-expiry', 'lbl-expiry', v => `${v}s`);
+  }
 
-    $('btn-refresh-devices').onclick = () => {
-      this.discovery.announce();
-      if (!this.discovery.wsConnected && !this.discovery.mqttConnected) this.discovery.restart();
-      this.notify.notify('Refreshing…', 'Scanning for nearby compatible devices.', 'info', { duration: 1800 });
+  _saveSettingsFromForm() {
+    const prevUrl = this.store.settings.signalingUrl;
+    const prevWs = this.store.settings.workspace;
+    const patch = {
+      deviceName: $('set-device-name')?.value?.trim() || this.store.device.name,
+      workspace: $('set-workspace')?.value?.trim() || 'local-default',
+      signalingUrl: $('set-signaling-url')?.value?.trim() || '',
+      turnUrl: $('set-turn-url')?.value?.trim() || '',
+      turnUser: $('set-turn-user')?.value?.trim() || '',
+      turnCredential: $('set-turn-cred')?.value || '',
+      autoConnectTrusted: Boolean($('set-auto-trust')?.checked),
+      gestureSensitivity: Number($('set-sensitivity')?.value || 1.0),
+      gestureHoldMs: Number($('set-hold')?.value || 750),
+      faceMode: $('set-face-mode')?.value === 'strict' ? 'strict' : 'any',
+      faceThreshold: Number($('set-threshold')?.value || 0.58),
+      sessionExpirySec: Number($('set-expiry')?.value || 60),
+      preferredResolution: $('set-resolution')?.value || 'auto',
+      biometricConsent: Boolean($('set-consent')?.checked),
+      requireLiveness: Boolean($('set-liveness')?.checked),
+      desktopNotifications: Boolean($('set-desktop-notif')?.checked),
     };
-
-    $('btn-apply-room').onclick = () => {
-      const room = ($('room-input').value || '').trim() || 'local-default';
-      this.store.updateSettings({ workspace: room });
+    this.store.updateSettings(patch);
+    if (patch.signalingUrl !== prevUrl || patch.workspace !== prevWs) {
       this.discovery.restart();
-      this.notify.notify('Room updated', `Searching room "${room}".`, 'success');
+    } else {
+      this.discovery.announce();
+    }
+    this.notify.notify('Settings saved', 'Updated preferences applied immediately.', 'success');
+  }
+
+  // ==================== GLOBAL EVENT DELEGATION ====================
+
+  _bindGlobalEvents() {
+    window.addEventListener('online', () => { this.store.networkOnline = true; this.discovery.restart(); this._updateTopbarPills(); });
+    window.addEventListener('offline', () => { this.store.networkOnline = false; this._updateTopbarPills(); });
+
+    $('theme-toggle').onclick = () => {
+      const next = this.store.settings.theme === 'light' ? 'dark' : 'light';
+      this.store.updateSettings({ theme: next });
+      this._applyTheme(next);
     };
 
-    $('btn-cam-start').onclick = () => this.vision.start();
-    $('btn-cam-stop').onclick = () => {
-      this.vision.stop();
-      this._resetGrabVisual();
+    $('mobile-menu-btn').onclick = () => {
+      $('sidebar').classList.toggle('open');
+      $('sidebar-backdrop').classList.toggle('open');
+    };
+    $('sidebar-backdrop').onclick = () => {
+      $('sidebar').classList.remove('open');
+      $('sidebar-backdrop').classList.remove('open');
     };
 
-    $('btn-pick-files').onclick = (e) => { e.stopPropagation(); $('input-files').click(); };
-    $('btn-pick-folder').onclick = (e) => { e.stopPropagation(); $('input-folder').click(); };
-    $('btn-clear-files').onclick = (e) => {
-      e.stopPropagation();
-      this.store.selectedFiles = [];
-      this._resetGrabVisual();
-      this.store.emit('files');
-    };
     $('input-files').onchange = (e) => { this._addFiles(e.target.files); e.target.value = ''; };
     $('input-folder').onchange = (e) => { this._addFiles(e.target.files); e.target.value = ''; };
 
-    const dz = $('dropzone');
-    dz.ondragover = (e) => { e.preventDefault(); dz.classList.add('dragover'); };
-    dz.ondragleave = () => dz.classList.remove('dragover');
-    dz.ondrop = (e) => { e.preventDefault(); dz.classList.remove('dragover'); this._handleDrop(e.dataTransfer); };
-    dz.onclick = (e) => { if (!e.target.closest('button')) $('input-files').click(); };
-
-    $('btn-action-direct').onclick = async () => {
-      if (!this.transfer.isTrustedConnection) {
-        return this.notify.notify('Connect a device first', 'Click Connect on a nearby device and trust it first.', 'warning');
-      }
-      if (!this.store.selectedFiles.length) return;
-      try {
-        await this.transfer.grabAndOffer(null, this.store.selectedFiles, 'direct');
-      } catch (e) {
-        this.notify.notify('Send failed', e.message, 'error');
-      }
+    $('btn-cam-start').onclick = () => {
+      this.vision.start().then(() => {
+        if (this.store.view === 'dashboard') {
+          $('vision-persistent-slot').style.display = 'block';
+          $('vision-persistent-slot').classList.add('compact');
+        }
+      });
     };
+    $('btn-cam-stop').onclick = () => {
+      this.vision.stop();
+      if (this.store.view === 'dashboard') $('vision-persistent-slot').style.display = 'none';
+    };
+    $('camera-select').onchange = (e) => {
+      this.store.updateSettings({ cameraDeviceId: e.target.value });
+      if (this.vision.active) { this.vision.stop(); this.vision.start(); }
+    };
+    $('mirror-toggle').onchange = (e) => {
+      this.store.updateSettings({ mirrorPreview: e.target.checked });
+      $('vision-stage').classList.toggle('mirrored', e.target.checked);
+    };
+    $('btn-manual-grab').onclick = () => this.vision.manualGrabVerify();
+    $('btn-manual-release').onclick = () => this.vision.manualReleaseVerify();
 
-    $('btn-action-grab').onclick = async () => {
-      if (!this.vision.active && !this.store.vision.loading) {
-        await this.vision.start();
+    document.addEventListener('change', async (e) => {
+      if (e.target.matches('[data-action-select="face-mode"]')) {
+        const mode = e.target.value === 'strict' ? 'strict' : 'any';
+        this.store.updateSettings({ faceMode: mode });
+        this.notify.notify(
+          'Verification mode updated',
+          mode === 'any'
+            ? 'Any Face mode active — any visible face can grab & receive with hand gestures.'
+            : 'Strict Same-Person Match active — loading recognition model…',
+          'info'
+        );
+        if (mode === 'strict' && this.vision.active) {
+          this.vision.faceVerifier.ensureRecognitionModel().catch(err => {
+            this.notify.notify('Recognition model error', err.message, 'error');
+          });
+        }
       }
-      if (this.vision.active) await this.vision.manualGrabVerify();
-    };
-    $('btn-action-cancel').onclick = () => {
-      this._resetGrabVisual();
-      this.transfer.cancel();
-    };
+    });
 
+    // Delegated click handler for all dynamic view actions
     document.addEventListener('click', async (e) => {
-      const btn = e.target.closest('[data-action]');
-      if (!btn) return;
-      const action = btn.dataset.action;
+      const navBtn = e.target.closest('[data-nav]');
+      if (navBtn) {
+        this.switchView(navBtn.dataset.nav);
+        return;
+      }
+      const actBtn = e.target.closest('[data-action]');
+      if (!actBtn) return;
+      const action = actBtn.dataset.action;
 
       if (action === 'connect-peer') {
-        const dev = this.store.nearbyDevices.find(d => d.id === btn.dataset.peerId);
+        const dev = this.store.nearbyDevices.find(d => d.id === actBtn.dataset.peerId);
         if (dev) this.transfer.connectToDevice(dev);
       } else if (action === 'disconnect-peer') {
-        this._resetGrabVisual();
         this.transfer.disconnect(true);
       } else if (action === 'trust-peer') {
         this.transfer.trustCurrentPeer();
+      } else if (action === 'untrust-device') {
+        this.store.removeTrustedDevice(actBtn.dataset.peerId);
+        this.notify.notify('Device removed', 'Removed from trusted devices list.', 'info');
+      } else if (action === 'rescan') {
+        this.discovery.announce();
+        if (!this.discovery.wsConnected && !this.discovery.mqttConnected) this.discovery.restart();
+        this.notify.notify('Scanning…', 'Broadcasted presence to nearby compatible devices.', 'info', { duration: 2200 });
+      } else if (action === 'apply-room') {
+        const room = ($('quick-workspace')?.value || '').trim() || 'local-default';
+        this.store.updateSettings({ workspace: room });
+        this.discovery.restart();
+        this.notify.notify('Room updated', `Discovering devices in room "${room}".`, 'success');
+      } else if (action === 'grant-consent') {
+        this.store.updateSettings({ biometricConsent: true });
+        this.notify.notify('Consent enabled', 'You can revoke this anytime in Settings.', 'success');
+        this._renderView(this.store.view);
+      } else if (action === 'pick-files') {
+        $('input-files').click();
+      } else if (action === 'pick-folder') {
+        $('input-folder').click();
+      } else if (action === 'clear-files') {
+        this.store.selectedFiles.forEach(f => { if (f.previewUrl) URL.revokeObjectURL(f.previewUrl); });
+        this.store.selectedFiles = [];
+        this.store.emit('files');
+      } else if (action === 'remove-file') {
+        const idx = this.store.selectedFiles.findIndex(f => f.id === actBtn.dataset.fileId);
+        if (idx >= 0) {
+          const [rem] = this.store.selectedFiles.splice(idx, 1);
+          if (rem?.previewUrl) URL.revokeObjectURL(rem.previewUrl);
+          this.store.emit('files');
+        }
+      } else if (action === 'remove-received') {
+        const idx = this.store.receivedFiles.findIndex(f => f.id === actBtn.dataset.recId);
+        if (idx >= 0) {
+          const [rem] = this.store.receivedFiles.splice(idx, 1);
+          if (rem?.url) URL.revokeObjectURL(rem.url);
+          this.store.emit('received');
+        }
+      } else if (action === 'choose-download-dir') {
+        try {
+          const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
+          this.store.downloadDirHandle = handle;
+          this.store.updateSettings({ downloadDirName: handle.name || 'Selected Folder' });
+          this.notify.notify('Download folder set', `Incoming files will stream directly to "${handle.name}".`, 'success');
+        } catch (err) {
+          if (err.name !== 'AbortError') this.notify.notify('Folder picker error', err.message, 'warning');
+        }
+      } else if (action === 'direct-send') {
+        try {
+          await this.transfer.grabAndOffer(null, this.store.selectedFiles, 'direct');
+        } catch (err) {
+          this.notify.notify('Send failed', err.message, 'error');
+        }
       } else if (action === 'accept-incoming') {
-        // Accept explicitly verifies face presence if camera is on, or accepts authorized peer cleanly
         if (this.vision.active && this.vision.faceVerifier.ready && this.transfer.incoming?.mode === 'strict') {
           await this.vision.manualReleaseVerify();
         } else {
@@ -666,60 +601,85 @@ class AirGrabApp {
         }
       } else if (action === 'reject-incoming') {
         this.transfer.rejectIncoming();
-      } else if (action === 'save-drawer-settings') {
-        const prevUrl = this.store.settings.signalingUrl;
-        const patch = {
-          faceMode: $('d-face-mode')?.value === 'strict' ? 'strict' : 'any',
-          deviceName: $('d-device-name')?.value?.trim() || this.store.device.name,
-          signalingUrl: $('d-sig-url')?.value?.trim() || '',
-          turnUrl: $('d-turn-url')?.value?.trim() || '',
-          turnUser: $('d-turn-user')?.value?.trim() || '',
-          turnCredential: $('d-turn-cred')?.value || '',
-          gestureHoldMs: Number($('d-hold')?.value || 600),
-        };
-        this.store.updateSettings(patch);
-        $('self-device-label').textContent = `${this.store.device.name} · ${this.store.device.deviceType || 'Laptop'} · ${this.store.device.os}`;
-        if (patch.signalingUrl !== prevUrl) this.discovery.restart();
-        else this.discovery.announce();
-        if (patch.faceMode === 'strict' && this.vision.active) {
-          this.vision.faceVerifier.ensureRecognitionModel().catch(() => {});
+      } else if (action === 'manual-grab') {
+        this.switchView('vision');
+        if (!this.vision.active && !this.store.vision.loading) {
+          await this.vision.start();
         }
-        this.notify.notify('Settings saved', 'Changes applied immediately.', 'success');
-      } else if (action === 'choose-download-dir') {
-        try {
-          const handle = await window.showDirectoryPicker({ mode: 'readwrite' });
-          this.store.downloadDirHandle = handle;
-          this.store.updateSettings({ downloadDirName: handle.name || 'Selected Folder' });
-          this.notify.notify('Folder selected', `Incoming files save to "${handle.name}" keeping folder structure.`, 'success');
-        } catch (err) {
-          if (err.name !== 'AbortError') this.notify.notify('Folder picker error', err.message, 'warning');
+        if (this.vision.active) this.vision.manualGrabVerify();
+      } else if (action === 'manual-release') {
+        this.switchView('vision');
+        if (!this.vision.active && !this.store.vision.loading) {
+          await this.vision.start();
         }
+        if (this.vision.active) this.vision.manualReleaseVerify();
+      } else if (action === 'pause-transfer') {
+        this.transfer.pause();
+      } else if (action === 'resume-transfer') {
+        this.transfer.resume();
+      } else if (action === 'cancel-transfer') {
+        this.transfer.cancel();
+      } else if (action === 'clear-history') {
+        this.store.clearHistory();
+        this.notify.notify('History cleared', 'All transfer logs removed.', 'info');
       } else if (action === 'run-diagnostics') {
-        btn.disabled = true;
-        btn.textContent = 'Running…';
+        actBtn.disabled = true;
+        actBtn.textContent = 'Running tests…';
         await this.diagnostics.runAll();
-        this._renderDrawer();
+        this._renderView('diagnostics');
+        this.notify.notify('Diagnostics complete', 'Review detailed PASS/FAIL/WARNING results.', 'info');
+      } else if (action === 'save-settings') {
+        this._saveSettingsFromForm();
+      } else if (action === 'request-notif') {
+        const perm = await this.notify.requestNativePermission();
+        this.notify.notify('OS Notification status', `Permission: ${perm}`, perm === 'granted' ? 'success' : 'warning');
+      } else if (action === 'reset-settings') {
+        this.store.updateSettings({ ...DEFAULT_SETTINGS, deviceName: this.store.device.name });
+        this._applyTheme(this.store.settings.theme);
+        this._renderView('settings');
+        this.notify.notify('Settings reset', 'Default values restored.', 'info');
       }
     });
   }
+
+  // ==================== PWA INSTALL & UPDATE LIFECYCLE ====================
 
   _registerPWA() {
     window.addEventListener('beforeinstallprompt', (e) => {
       e.preventDefault();
       this.store.deferredInstallPrompt = e;
-      const btn = $('btn-install-pwa');
+      const btn = $('install-pwa-btn');
       btn.style.display = 'inline-flex';
       btn.onclick = async () => {
         if (!this.store.deferredInstallPrompt) return;
         this.store.deferredInstallPrompt.prompt();
-        await this.store.deferredInstallPrompt.userChoice;
+        const choice = await this.store.deferredInstallPrompt.userChoice;
+        if (choice?.outcome === 'accepted') {
+          this.notify.notify('Installing AirGrab AI', 'App added to your device.', 'success');
+        }
         this.store.deferredInstallPrompt = null;
         btn.style.display = 'none';
       };
     });
 
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost' || location.hostname === '127.0.0.1')) {
-      navigator.serviceWorker.register('./sw.js').catch(() => {});
+      navigator.serviceWorker.register('./sw.js').then((reg) => {
+        reg.addEventListener('updatefound', () => {
+          const nw = reg.installing;
+          if (!nw) return;
+          nw.addEventListener('statechange', () => {
+            if (nw.state === 'installed' && navigator.serviceWorker.controller) {
+              const btn = $('update-pwa-btn');
+              btn.style.display = 'inline-flex';
+              btn.onclick = () => {
+                nw.postMessage({ type: 'SKIP_WAITING' });
+                location.reload();
+              };
+              this.notify.notify('Update available', 'Click Reload in the sidebar for the latest AirGrab AI.', 'info');
+            }
+          });
+        });
+      }).catch(() => {});
     }
   }
 }

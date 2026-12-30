@@ -265,6 +265,9 @@ export function renderSendView(store) {
           <span><b>End-to-end verification:</b> Files are <u>never transmitted</u> until both devices click Trust and verify the same user's face and liveness check.</span>
         </div>
         <div class="row">
+          <button class="btn btn-primary" data-action="direct-send" ${!store.selectedFiles.length || store.connectionState !== 'trusted' ? 'disabled' : ''}>
+            ${getIcon('send', 16)} Send Now
+          </button>
           <button class="btn btn-mint" data-action="manual-grab" ${!store.selectedFiles.length || store.connectionState !== 'trusted' ? 'disabled' : ''}>
             ${getIcon('camera', 16)} Verify Face &amp; Grab Files
           </button>
@@ -506,6 +509,18 @@ export function renderSettingsView(store) {
           <label for="set-signaling-url">Custom Signaling Server URL (optional)</label>
           <input class="input" id="set-signaling-url" placeholder="Auto (same origin /ws)" value="${escapeHTML(s.signalingUrl)}">
           <small>Leave blank when running AirGrab's included server (<code class="mono">npm start</code>).</small>
+        </div>
+        <div class="field">
+          <label for="set-turn-url">Custom TURN Relay URL (optional)</label>
+          <input class="input" id="set-turn-url" placeholder="Auto (OpenRelay TURN/TLS fallback)" value="${escapeHTML(s.turnUrl || '')}">
+          <small>Built-in public TURN bypasses strict NAT/firewalls automatically. Add your own for dedicated bandwidth.</small>
+        </div>
+        <div class="field">
+          <label>TURN Username / Credential (optional)</label>
+          <div class="row">
+            <input class="input" id="set-turn-user" placeholder="Username" style="flex:1;min-width:120px" value="${escapeHTML(s.turnUser || '')}">
+            <input class="input" id="set-turn-cred" type="password" placeholder="Credential" style="flex:1;min-width:120px" value="${escapeHTML(s.turnCredential || '')}">
+          </div>
         </div>
         <div class="switch-row">
           <div><b>Auto-connect trusted devices</b><div class="text-soft" style="font-size:11.5px">Automatically skip approval prompt for verified fingerprints</div></div>
